@@ -4,6 +4,7 @@
 """
 
 import sys
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -649,7 +650,10 @@ def test_run_spin_without_cookie_notifies_failure():
 
 
 def test_hour_report_pushed_for_completed_hour():
-    """跨自然小时后推送已结束小时的时报。"""
+    """跨自然小时后推送已结束小时的时报。
+
+    小时键按当前时间往前推，避免测试结果依赖运行环境时区。
+    """
     module = load_plugin()
     reset_stubs()
     stats = load_stats()
@@ -657,15 +661,35 @@ def test_hour_report_pushed_for_completed_hour():
     plugin = module.CbgLuckyWheel()
     plugin.init_plugin({"enabled": True, "cookie": "c_secure_pass=abc", "notify": True})
 
-    bucket = stats.HourBucket("2026-12-07 10")
+    past_hour = past_hour_key()
+    bucket = stats.HourBucket(past_hour)
     bucket.add([1, 7])
-    plugin.save_data("hour_buckets", {"2026-12-07 10": bucket.to_dict()})
+    plugin.save_data("hour_buckets", {past_hour: bucket.to_dict()})
 
     plugin._CbgLuckyWheel__flush_hour_reports()
 
     assert plugin.messages
     assert "整点时报" in plugin.messages[-1]["title"]
-    assert "2026-12-07 10" in plugin.messages[-1]["text"]
+    assert past_hour in plugin.messages[-1]["text"]
+
+
+def test_hour_report_skips_current_hour():
+    """当前小时尚未结束时不推送，避免把未过完的小时提前归档。"""
+    module = load_plugin()
+    reset_stubs()
+    stats = load_stats()
+
+    plugin = module.CbgLuckyWheel()
+    plugin.init_plugin({"enabled": True, "cookie": "c_secure_pass=abc", "notify": True})
+
+    current_hour = current_hour_key()
+    bucket = stats.HourBucket(current_hour)
+    bucket.add([1])
+    plugin.save_data("hour_buckets", {current_hour: bucket.to_dict()})
+
+    plugin._CbgLuckyWheel__flush_hour_reports()
+
+    assert plugin.messages == []
 
 
 def test_hour_report_not_pushed_twice():
@@ -677,14 +701,16 @@ def test_hour_report_not_pushed_twice():
     plugin = module.CbgLuckyWheel()
     plugin.init_plugin({"enabled": True, "cookie": "c_secure_pass=abc", "notify": True})
 
-    bucket = stats.HourBucket("2026-12-07 10")
+    past_hour = past_hour_key()
+    bucket = stats.HourBucket(past_hour)
     bucket.add([1])
-    plugin.save_data("hour_buckets", {"2026-12-07 10": bucket.to_dict()})
+    plugin.save_data("hour_buckets", {past_hour: bucket.to_dict()})
 
     plugin._CbgLuckyWheel__flush_hour_reports()
     count_after_first = len(plugin.messages)
     plugin._CbgLuckyWheel__flush_hour_reports()
 
+    assert count_after_first == 1
     assert len(plugin.messages) == count_after_first
 
 
@@ -704,9 +730,9 @@ def test_hour_report_suppressed_when_disabled():
         }
     )
 
-    bucket = stats.HourBucket("2026-12-07 10")
+    bucket = stats.HourBucket(past_hour_key())
     bucket.add([1])
-    plugin.save_data("hour_buckets", {"2026-12-07 10": bucket.to_dict()})
+    plugin.save_data("hour_buckets", {past_hour_key(): bucket.to_dict()})
 
     plugin._CbgLuckyWheel__flush_hour_reports()
 
@@ -1204,6 +1230,16 @@ def load_constants():
     from conftest import load_submodule
 
     return load_submodule("constants")
+
+
+def current_hour_key():
+    """返回当前自然小时的小时键。"""
+    return datetime.now().strftime("%Y-%m-%d %H")
+
+
+def past_hour_key(hours_ago: int = 3):
+    """返回若干小时前的小时键，用于构造已经结束的自然小时。"""
+    return (datetime.now() - timedelta(hours=hours_ago)).strftime("%Y-%m-%d %H")
 
 
 def load_stats():
