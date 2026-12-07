@@ -13,7 +13,6 @@ from app.sdk.network import RequestUtils
 
 from .constants import (
     INDEX_URL,
-    LOG_API_URL,
     REQUEST_TIMEOUT,
     SPIN_API_URL,
     WHEEL_PAGE_URL,
@@ -179,51 +178,6 @@ class CbgLuckyWheelClient:
 
         message = str(data.get("message") or data.get("msg") or "抽奖失败")
         raise SpinError(message, self._classify_error(message))
-
-    def fetch_logs(self, page: int = 1) -> Dict[str, Any]:
-        """读取站点抽奖记录。
-
-        站点每页固定返回 20 条记录，一次抽奖对应一条记录，
-        因此同一批次的记录会共享同一个时间戳。
-
-        :param page: 页码，从 1 开始
-        :return: 包含 logs、total、page 的字典
-        :raises SpinError: 接口返回业务错误或响应无法解析
-        """
-        response = self._client.get_res(
-            LOG_API_URL,
-            params={"page": page},
-            headers=self._headers(WHEEL_PAGE_URL),
-        )
-        if response is None:
-            raise SpinError("请求失败，无法连接藏宝阁", "unknown")
-        try:
-            status_code = response.status_code
-            text = response.text
-        finally:
-            response.close()
-
-        if status_code != 200:
-            raise SpinError(f"接口返回 HTTP {status_code}", "unknown")
-
-        try:
-            data = response_json(text)
-        except ValueError:
-            raise SpinError("接口返回内容不是合法 JSON", "unknown")
-
-        if not isinstance(data, dict):
-            raise SpinError("接口返回内容格式异常", "unknown")
-
-        if data.get("status") != "success":
-            message = str(data.get("message") or data.get("msg") or "读取抽奖记录失败")
-            raise SpinError(message, self._classify_error(message))
-
-        logs = data.get("logs")
-        return {
-            "logs": logs if isinstance(logs, list) else [],
-            "total": int(data.get("total") or 0),
-            "page": int(data.get("page") or page),
-        }
 
     def fetch_user_info(self) -> Dict[str, str]:
         """解析站点首页获取账户信息。

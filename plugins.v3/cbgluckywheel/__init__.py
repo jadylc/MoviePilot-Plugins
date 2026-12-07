@@ -24,9 +24,7 @@ from apscheduler.triggers.cron import CronTrigger
 from .client import CbgLuckyWheelClient, SpinError
 from .constants import (
     COST_MAGIC_POINT,
-    LOG_PAGE_SIZE,
     MAX_HISTORY,
-    MAX_LOG_PAGES,
     PAGE_HISTORY_SIZE,
     SITE_DOMAIN,
     SUPPORTED_COUNTS,
@@ -106,7 +104,7 @@ class CbgLuckyWheel(_PluginBase):
     # 插件图标
     plugin_icon = "statistic.png"
     # 插件版本
-    plugin_version = "1.2.0"
+    plugin_version = "1.3.0"
     # 插件作者
     plugin_author = "Jadylc"
     # 作者主页
@@ -558,7 +556,6 @@ class CbgLuckyWheel(_PluginBase):
                                     self.__info_col("📊 分享率", user_info.get("ratio")),
                                     self.__info_col("🎫 邀请数", user_info.get("invite")),
                                     self.__info_col("📋 补签卡", user_info.get("repair_card")),
-                                    self.__info_col("🎰 站点累计抽", self.__get_site_total()),
                                 ],
                             },
                         ],
@@ -722,13 +719,13 @@ class CbgLuckyWheel(_PluginBase):
         stop_event = threading.Event()
         self._stop_event = stop_event
         stop_reason = ""
+        pending_records: List[SpinRecord] = []
         try:
             logger.info(
                 f"🎰 藏宝阁抽奖开始：每批 {self._spin_count} 抽，"
                 f"{'持续模式' if self._loop_forever else f'共 {self._rounds} 批'}"
             )
             index = 0
-            self.__sync_site_logs(client)
             while True:
                 if stop_event.is_set():
                     stop_reason = "任务被手动停止"
@@ -751,14 +748,26 @@ class CbgLuckyWheel(_PluginBase):
                     magic_after=result.new_magic_point,
                     extra_message=result.extra_message,
                 )
-                self.__save_record(record)
                 self.__merge_bucket(record)
-                if result.extra_message:
-                    logger.info(f"  ℹ️ 站点说明：{result.extra_message}")
-                logger.info(
-                    f"  ✅ 第 {index} 批 {self._spin_count} 抽完成，"
-                    f"累计 {session.draw_count} 抽，中奖 {session.win_count} 次"
-                )
+
+                # 持续模式下每批都写库与打日志会拖慢节奏并淹没日志：
+                # 记录攒够一批再写，日志只在关键节点输出
+                if self._loop_forever:
+                    pending_records.append(record)
+                    if len(pending_records) >= 10:
+                        self.__save_records(pending_records)
+                        pending_records = []
+                    if index % 100 == 0:
+                        logger.info(
+                            f"  ✅ 已抽 {index} 批，累计 {session.draw_count} 抽，"
+                            f"中奖 {session.win_count} 次"
+                        )
+                else:
+                    self.__save_records([record])
+                    logger.info(
+                        f"  ✅ 第 {index} 批 {self._spin_count} 抽完成，"
+                        f"累计 {session.draw_count} 抽，中奖 {session.win_count} 次"
+                    )
 
                 # 跨自然小时时立即归档上报，避免长循环把多小时的统计压在一起
                 self.__flush_hour_reports()
@@ -767,11 +776,12 @@ class CbgLuckyWheel(_PluginBase):
                     break
 
                 delay = self.__random_interval()
-                logger.debug(f"藏宝阁抽奖：等待 {delay} 秒后继续")
                 if stop_event.wait(delay):
                     stop_reason = "任务被手动停止"
                     break
 
+            if pending_records:
+                self.__save_records(pending_records)
             self.__flush_hour_reports(final=True)
 
             if stop_reason:
@@ -890,96 +900,21 @@ class CbgLuckyWheel(_PluginBase):
 
     def __save_record(self, record: SpinRecord) -> None:
         """保存一条抽奖记录。"""
-        records = self.__get_records_raw()
-        records.insert(0, record.to_dict())
-        if len(records) > MAX_HISTORY:
-            records = records[:MAX_HISTORY]
-        self.save_data("history", records)
+        self.__save_records([record])
 
-    def __sync_site_logs(self, client: CbgLuckyWheelClient) -> int:
-        """拉取站点抽奖记录并与本地记录合并。
+    def __save_records(self, records: List[SpinRecord]) -> None:
+        """批量保存抽奖记录，最新的排在最前。
 
-        站点记录是权威来源，用于补齐插件启动前或其它会话产生的抽奖。
-        注意站点每页只返回 20 条记录，而一次抽奖可产生上百条，
-        因此这里按「已同步记录数」推进页码，逐页拉取到本地追平为止。
-
-        :param client: 已建立的站点客户端
-        :return: 新增的记录条数
+        :param records: 待保存的抽奖记录
         """
-        added = 0
-        page = 1
-        try:
-            while True:
-                result = client.fetch_logs(page=page)
-                logs = result.get("logs") or []
-                self.save_data("site_log_total", int(result.get("total") or 0))
-                if not logs:
-                    break
-                added += self.__merge_site_logs(logs)
-                total = int(result.get("total") or 0)
-                if total and len(logs) < LOG_PAGE_SIZE:
-                    break
-                if len(logs) < LOG_PAGE_SIZE:
-                    break
-                page += 1
-                if page > MAX_LOG_PAGES:
-                    break
-        except SpinError as err:
-            logger.warning(f"藏宝阁抽奖：同步站点记录失败：{err.message}")
-            return added
-        except Exception as err:  # noqa: BLE001 - 同步失败不应中断抽奖
-            logger.warning(f"藏宝阁抽奖：同步站点记录异常：{err}")
-            return added
-
-        if added:
-            logger.info(f"藏宝阁抽奖：已同步站点记录 {added} 条")
-        return added
-
-    def __merge_site_logs(self, logs: List[Any]) -> int:
-        """把一批站点记录并入本地历史。
-
-        站点一次抽奖会产生多条共享同一时间戳的记录，
-        因此按「时间戳 + 奖品名称」组合去重，不能只按时间戳判断。
-
-        :param logs: 站点返回的记录列表
-        :return: 新增的记录条数
-        """
-        records = self.__get_records_raw()
-        known = set()
-        for item in records:
-            known.add(self.__record_key(item.get("time"), item.get("site_name")))
-        added = 0
-        for item in logs:
-            if not isinstance(item, dict):
-                continue
-            stamp = str(item.get("time") or "")
-            name = str(item.get("name") or "")
-            if not stamp or not name:
-                continue
-            key = self.__record_key(stamp, name)
-            if key in known:
-                continue
-            known.add(key)
-            records.append(
-                {
-                    "time": stamp,
-                    "prize_ids": [],
-                    "magic_gain": 0,
-                    "site_name": name,
-                }
-            )
-            added += 1
-        if added:
-            records.sort(key=lambda entry: str(entry.get("time") or ""), reverse=True)
-            if len(records) > MAX_HISTORY:
-                records = records[:MAX_HISTORY]
-            self.save_data("history", records)
-        return added
-
-    @staticmethod
-    def __record_key(time_str: Any, name: Any) -> str:
-        """生成记录去重键，同一时间戳下的不同奖品视为不同记录。"""
-        return f"{time_str}|{name}"
+        if not records:
+            return
+        history = self.__get_records_raw()
+        for record in records:
+            history.insert(0, record.to_dict())
+        if len(history) > MAX_HISTORY:
+            history = history[:MAX_HISTORY]
+        self.save_data("history", history)
 
     def __get_records_raw(self) -> List[Dict[str, Any]]:
         """读取原始抽奖记录列表。"""
@@ -1033,13 +968,6 @@ class CbgLuckyWheel(_PluginBase):
             {"name": name, "count": count}
             for name, count in sorted(counter.items(), key=lambda item: item[1], reverse=True)
         ]
-
-    def __get_site_total(self) -> str:
-        """返回站点记录的累计抽奖次数。"""
-        total = self.get_data("site_log_total")
-        if not total:
-            return "-"
-        return f"{int(total):,}"
 
     def __get_user_info(self) -> Dict[str, str]:
         """读取并缓存站点账户信息。"""
@@ -1190,7 +1118,7 @@ class CbgLuckyWheel(_PluginBase):
     def __build_history_rows(records: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         """构造抽奖记录表格的行。
 
-        同时展示插件自身记录与从站点同步的记录，站点记录只带奖品名称。
+        每行对应一批抽奖，展示该批的抽奖次数与中奖明细。
         """
         if not records:
             return [
@@ -1213,20 +1141,16 @@ class CbgLuckyWheel(_PluginBase):
                 prize = get_prize(prize_id)
                 if prize.win:
                     wins.append(prize.name)
-            site_name = str(record.get("site_name") or "")
-            if site_name:
-                detail = site_name
-                count_text = "站点"
-            else:
-                detail = "、".join(wins) if wins else "谢谢参与"
-                count_text = f"{len(prize_ids)} 抽"
             rows.append({
                 "component": "tr",
                 "content": [
                     {"component": "td", "text": record.get("time") or "-"},
-                    {"component": "td", "text": count_text},
+                    {"component": "td", "text": f"{len(prize_ids)} 抽"},
                     {"component": "td", "text": len(prize_ids) if prize_ids else "-"},
-                    {"component": "td", "text": detail},
+                    {
+                        "component": "td",
+                        "text": "、".join(wins) if wins else "谢谢参与",
+                    },
                 ],
             })
         return rows

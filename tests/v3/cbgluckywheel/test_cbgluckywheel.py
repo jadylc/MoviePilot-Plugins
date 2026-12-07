@@ -295,25 +295,6 @@ def test_spin_raises_on_empty_prize_list():
         client.spin(1)
 
 
-def test_fetch_logs_returns_records():
-    """抽奖记录接口返回日志与总数。"""
-    client_module = load_client()
-    reset_stubs()
-    StubRequestUtils.responses = [
-        StubHttpResponse(
-            200,
-            '{"status":"success","total":42,"page":1,"logs":[{"name":"魔力值1000","time":"2026-12-07 10:00:00"}]}',
-        )
-    ]
-
-    client = client_module.CbgLuckyWheelClient("c_secure_pass=abc")
-    result = client.fetch_logs(page=1)
-
-    assert result["total"] == 42
-    assert result["page"] == 1
-    assert len(result["logs"]) == 1
-
-
 def test_fetch_user_info_parses_index_page():
     """首页解析能取出用户名与魔力值等账户信息。"""
     client_module = load_client()
@@ -493,6 +474,61 @@ def test_run_spin_executes_configured_rounds():
     assert len(records) == 2
 
 
+def test_run_spin_in_loop_forever_batches_history():
+    """持续模式把记录攒批写库，不会重复保存。"""
+    module = load_plugin()
+    reset_stubs()
+
+    class StoppingClient:
+        """抽够批次后停用插件的客户端。"""
+
+        calls = []
+
+        def __init__(self, cookie):
+            """记录构造入参。"""
+            self.cookie = cookie
+
+        def spin(self, count):
+            """达到 12 批时停用插件。"""
+            client_module = load_client()
+            type(self).calls.append(count)
+            if len(type(self).calls) >= 12:
+                plugin.stop_service()
+            return client_module.SpinResult(
+                prize_ids=[1, 7], new_magic_point=None, extra_message=""
+            )
+
+        def close(self):
+            """关闭客户端。"""
+
+    plugin = module.CbgLuckyWheel()
+    plugin.init_plugin(
+        {
+            "enabled": True,
+            "cookie": "c_secure_pass=abc",
+            "spin_count": 10,
+            "loop_forever": True,
+            "min_interval": 0,
+            "max_interval": 0,
+            "notify": True,
+        }
+    )
+    plugin._CbgLuckyWheel__get_site_cookie = lambda: ""
+
+    original = module.CbgLuckyWheelClient
+    module.CbgLuckyWheelClient = StoppingClient
+    try:
+        plugin.run_spin()
+    finally:
+        module.CbgLuckyWheelClient = original
+
+    records = plugin.get_data("history")
+    # 12 批各写一条，攒批写入不应产生重复
+    assert len(records) == len(StoppingClient.calls)
+    # 每条记录都应是独立的一批（2 个奖品）
+    assert all(len(r["prize_ids"]) == 2 for r in records)
+
+
 def test_run_spin_stops_on_insufficient_magic():
     """魔力不足时中止循环并推送停止通知。"""
     module = load_plugin()
@@ -513,9 +549,6 @@ def test_run_spin_stops_on_insufficient_magic():
             client_module = load_client()
             raise client_module.SpinError("魔力值不足", "insufficient")
 
-        def fetch_logs(self, page=1):
-            """返回空的站点记录。"""
-            return {"logs": [], "total": 0, "page": page}
 
         def close(self):
             """关闭客户端。"""
@@ -569,9 +602,6 @@ def test_run_spin_stops_when_disabled_midway():
                 prize_ids=[1, 7], new_magic_point=None, extra_message=""
             )
 
-        def fetch_logs(self, page=1):
-            """返回空的站点记录。"""
-            return {"logs": [], "total": 0, "page": page}
 
         def close(self):
             """关闭客户端。"""
@@ -818,99 +848,6 @@ def test_cookie_falls_back_to_site_managed_value():
     assert plugin._CbgLuckyWheel__get_site_cookie() == "c_secure_pass=fromsite"
 
 
-def test_site_log_sync_merges_new_records():
-    """站点记录按时间戳与奖品名称组合去重后并入本地历史。"""
-    module = load_plugin()
-    reset_stubs()
-
-    plugin = module.CbgLuckyWheel()
-    plugin.init_plugin({"enabled": True, "cookie": "c_secure_pass=abc"})
-    plugin.save_data(
-        "history",
-        [
-            {
-                "time": "2026-12-07 15:54:23",
-                "prize_ids": [],
-                "magic_gain": 0,
-                "site_name": "魔力值1000",
-            }
-        ],
-    )
-
-    class LogClient:
-        """返回固定站点记录的客户端。"""
-
-        def fetch_logs(self, page=1):
-            """返回站点记录。"""
-            return {
-                "logs": [
-                    {"time": "2026-12-07 15:54:23", "name": "魔力值1000"},
-                    {"time": "2026-12-07 15:54:23", "name": "谢谢参与"},
-                    {"time": "2026-12-07 15:54:23", "name": "魔力值2000"},
-                ],
-                "total": 3,
-                "page": 1,
-            }
-
-    added = plugin._CbgLuckyWheel__sync_site_logs(LogClient())
-
-    # 同一时间戳下不同奖品属于不同记录，只有完全相同的一条被去重
-    assert added == 2
-    records = plugin.get_data("history")
-    assert len(records) == 3
-    assert plugin.get_data("site_log_total") == 3
-
-
-def test_site_log_sync_keeps_same_timestamp_different_prizes():
-    """同一时间戳下的不同奖品记录不会互相覆盖。"""
-    module = load_plugin()
-    reset_stubs()
-
-    plugin = module.CbgLuckyWheel()
-    plugin.init_plugin({"enabled": True, "cookie": "c_secure_pass=abc"})
-
-    class LogClient:
-        """返回同一时间戳下多条不同奖品记录的客户端。"""
-
-        def fetch_logs(self, page=1):
-            """返回同一批次的站点记录。"""
-            return {
-                "logs": [
-                    {"time": "2026-12-07 15:54:23", "name": "魔力值1000"},
-                    {"time": "2026-12-07 15:54:23", "name": "魔力值1000"},
-                    {"time": "2026-12-07 15:54:23", "name": "上传量1G"},
-                ],
-                "total": 3,
-                "page": 1,
-            }
-
-    added = plugin._CbgLuckyWheel__sync_site_logs(LogClient())
-
-    assert added == 2
-    names = [item.get("site_name") for item in plugin.get_data("history")]
-    assert names.count("魔力值1000") == 1
-    assert names.count("上传量1G") == 1
-
-
-def test_site_log_sync_handles_failure():
-    """站点记录同步失败时不抛出异常。"""
-    module = load_plugin()
-    reset_stubs()
-    client_module = load_client()
-
-    plugin = module.CbgLuckyWheel()
-    plugin.init_plugin({"enabled": True, "cookie": "c_secure_pass=abc"})
-
-    class FailingClient:
-        """始终返回错误的客户端。"""
-
-        def fetch_logs(self, page=1):
-            """返回会话过期错误。"""
-            raise client_module.SpinError("未登录或会话已过期。", "session")
-
-    assert plugin._CbgLuckyWheel__sync_site_logs(FailingClient()) == 0
-
-
 def test_history_rows_show_site_synced_records():
     """历史表格同时展示插件记录与站点记录。"""
     module = load_plugin()
@@ -922,16 +859,17 @@ def test_history_rows_show_site_synced_records():
     rows = module.CbgLuckyWheel._CbgLuckyWheel__build_history_rows(
         [
             {"time": "2026-12-07 10:00:00", "prize_ids": [1, 7], "magic_gain": 1000},
-            {"time": "2026-12-07 11:00:00", "prize_ids": [], "site_name": "谢谢参与"},
+            {"time": "2026-12-07 11:00:00", "prize_ids": [7, 7], "magic_gain": 0},
         ]
     )
 
     assert len(rows) == 2
     first = rows[0]["content"]
     assert first[1]["text"] == "2 抽"
+    assert first[2]["text"] == 2
     assert first[3]["text"] == "魔力值1000"
     second = rows[1]["content"]
-    assert second[1]["text"] == "站点"
+    assert second[1]["text"] == "2 抽"
     assert second[3]["text"] == "谢谢参与"
 
 
@@ -1086,31 +1024,6 @@ def test_hour_bucket_estimate_includes_vip_conversion():
     assert summary["net_magic"] == 101000 - 6000
 
 
-def test_log_name_mapping_covers_all_site_names():
-    """站点记录里出现的所有奖品名称都能还原为奖品 ID。"""
-    constants = load_constants()
-
-    expected = {
-        "魔力值1000": 1,
-        "上传量1G": 2,
-        "补签卡1张": 3,
-        "彩虹ID(7天)": 4,
-        "VIP(7天)": 5,
-        "VIP (已折算为 50,000 魔力)": 5,
-        "邀请码(7天)": 6,
-        "谢谢参与": 7,
-        "魔力值2000": 8,
-        "改名卡1张": 9,
-        "上传量2G": 10,
-    }
-    for name, prize_id in expected.items():
-        assert constants.prize_id_from_log_name(name) == prize_id
-
-    assert constants.prize_id_from_log_name("不存在的奖品") is None
-    assert constants.prize_id_from_log_name("") is None
-    assert constants.prize_id_from_log_name(None) is None
-
-
 # ----------------------------------------------------------------------
 # 测试辅助
 # ----------------------------------------------------------------------
@@ -1188,9 +1101,6 @@ def load_client_stub():
                 extra_message="",
             )
 
-        def fetch_logs(self, page=1):
-            """返回空的站点记录。"""
-            return {"logs": [], "total": 0, "page": page}
 
         def fetch_user_info(self):
             """返回空账户信息。"""

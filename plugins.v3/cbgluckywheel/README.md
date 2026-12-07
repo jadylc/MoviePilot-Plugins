@@ -38,10 +38,12 @@
 插件直接调用藏宝阁的转盘接口，不依赖浏览器自动化：
 
 - `POST /api/api_luckywheel.php`，请求体 `{"count": N}`，返回 `status`、`prize_ids`、`new_magic_point`、`extra_message`
-- `GET /api/api_luckywheel_log.php?page=N`，返回站点侧的抽奖记录（每次抽奖一条记录，同批次共享时间戳）
 - `GET /index.php`，解析魔力值、上传量、分享率等账户信息
 
 每局抽奖消耗 2000 魔力值。
+
+官方页面虽然提供抽奖记录查询（每页 20 条，最多保留 500 条），但由于记录会滚动淘汰，
+且无法还原每批抽奖的完整奖品列表，插件不依赖该接口，历史统计全部基于自身抽奖结果。
 
 ### 收益统计口径
 
