@@ -945,6 +945,76 @@ def test_history_section_is_collapsible():
     assert "抽奖记录" in title_text
 
 
+def test_hourly_magic_section_lists_each_hour():
+    """按小时统计只列魔力值相关列，且按小时倒序。"""
+    module = load_plugin()
+    stats = load_stats()
+    reset_stubs()
+
+    buckets = []
+    for hour, rounds in (("2026-12-07 09", 1), ("2026-12-07 10", 2)):
+        bucket = stats.HourBucket(hour)
+        for _ in range(rounds):
+            bucket.add([1, 8], converted=False)
+            bucket.add_spent(2 * 2000)
+        buckets.append(bucket)
+
+    section = module.CbgLuckyWheel._CbgLuckyWheel__build_hourly_magic_section(buckets)
+    assert section["component"] == "VExpansionPanels"
+    panel = section["content"][0]
+    title = str(panel["content"][0])
+    assert "按小时统计" in title
+
+    text_node = next(
+        node for node in panel["content"] if node["component"] == "VExpansionPanelText"
+    )
+    assert isinstance(text_node["content"], list) and text_node["content"]
+    table = text_node["content"][0]
+    headers = [c["text"] for c in table["content"][0]["content"][0]["content"]]
+    assert headers == ["小时", "抽奖次数", "中奖次数", "收益合计", "抽奖消耗", "净收益"]
+
+    rows = table["content"][1]["content"]
+    assert len(rows) == 2
+    # 倒序：10 点在 09 点前面
+    assert rows[0]["content"][0]["text"] == "2026-12-07 10"
+    # 每批 1000+2000=3000，两轮共 6000；消耗 2*2*2000=8000
+    assert rows[0]["content"][3]["text"] == "+6,000"
+    assert rows[0]["content"][4]["text"] == "-8,000"
+    assert rows[0]["content"][5]["text"] == "-2,000"
+
+
+def test_hourly_magic_section_empty():
+    """没有归档时给出可展开的空态。"""
+    module = load_plugin()
+    reset_stubs()
+
+    section = module.CbgLuckyWheel._CbgLuckyWheel__build_hourly_magic_section([])
+    panel = section["content"][0]
+    text_node = next(
+        node for node in panel["content"] if node["component"] == "VExpansionPanelText"
+    )
+    assert isinstance(text_node["content"], list)
+    assert text_node["content"][0]["text"] == "暂无数据"
+
+
+def test_prize_distribution_removed_from_page():
+    """详情页不再包含今日/昨日奖品分布模块。"""
+    module = load_plugin()
+    reset_stubs()
+
+    plugin = module.CbgLuckyWheel()
+    plugin.init_plugin({"enabled": True, "cookie": "c_secure_pass=abc"})
+    plugin._CbgLuckyWheel__get_site_cookie = lambda: ""
+    plugin._CbgLuckyWheel__get_user_info = lambda: {k: "" for k in [
+        "username", "bonus", "upload", "download", "ratio", "invite", "repair_card"]}
+
+    page = plugin.get_page()
+    text = str(page)
+    for removed in ("昨日奖品", "今日奖品", "奖品分布"):
+        assert removed not in text
+    assert "按小时统计" in text
+
+
 def test_earning_breakdown_splits_magic_sources():
     """收益构成拆出奖品面额、折算与消耗三项。"""
     module = load_plugin()

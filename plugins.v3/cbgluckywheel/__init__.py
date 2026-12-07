@@ -6,8 +6,7 @@
 
 import random
 import threading
-import time
-from datetime import datetime, timedelta
+from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
 
 from pydantic import BaseModel, Field
@@ -105,7 +104,7 @@ class CbgLuckyWheel(_PluginBase):
     # 插件图标
     plugin_icon = "statistic.png"
     # 插件版本
-    plugin_version = "1.6.0"
+    plugin_version = "1.7.0"
     # 插件作者
     plugin_author = "Jadylc"
     # 作者主页
@@ -534,7 +533,6 @@ class CbgLuckyWheel(_PluginBase):
         records = self.__get_records_raw()
         buckets = list(self.__get_buckets().values())
         user_info = self.__get_user_info()
-        today_bucket, yesterday_bucket = self.__get_recent_buckets()
         return [
             {
                 "component": "VCard",
@@ -604,78 +602,7 @@ class CbgLuckyWheel(_PluginBase):
                 "component": "VDivider",
                 "props": {"class": "my-4"},
             },
-            {
-                "component": "div",
-                "props": {"class": "text-h6 mb-3"},
-                "text": "🏆 奖品分布",
-            },
-            {
-                "component": "VRow",
-                "content": [
-                    {
-                        "component": "VCol",
-                        "props": {"cols": 12, "md": 6},
-                        "content": [
-                            {
-                                "component": "VCard",
-                                "props": {"variant": "tonal", "class": "h-100"},
-                                "content": [
-                                    {
-                                        "component": "VCardTitle",
-                                        "text": "今日奖品",
-                                    },
-                                    {
-                                        "component": "VCardText",
-                                        "content": [
-                                            self.__summary_chart(
-                                                "今日奖品分布", today_bucket
-                                            ),
-                                            {
-                                                "component": "VRow",
-                                                "props": {"dense": True},
-                                                "content": self.__summary_grid(
-                                                    today_bucket
-                                                ),
-                                            },
-                                        ],
-                                    },
-                                ],
-                            }
-                        ],
-                    },
-                    {
-                        "component": "VCol",
-                        "props": {"cols": 12, "md": 6},
-                        "content": [
-                            {
-                                "component": "VCard",
-                                "props": {"variant": "tonal", "class": "h-100"},
-                                "content": [
-                                    {
-                                        "component": "VCardTitle",
-                                        "text": "昨日奖品",
-                                    },
-                                    {
-                                        "component": "VCardText",
-                                        "content": [
-                                            self.__summary_chart(
-                                                "昨日奖品分布", yesterday_bucket
-                                            ),
-                                            {
-                                                "component": "VRow",
-                                                "props": {"dense": True},
-                                                "content": self.__summary_grid(
-                                                    yesterday_bucket
-                                                ),
-                                            },
-                                        ],
-                                    },
-                                ],
-                            }
-                        ],
-                    },
-                ],
-            },
+            self.__build_hourly_magic_section(buckets),
             {
                 "component": "VDivider",
                 "props": {"class": "my-4"},
@@ -926,50 +853,6 @@ class CbgLuckyWheel(_PluginBase):
         payload = {key: bucket.to_dict() for key, bucket in buckets.items()}
         self.save_data("hour_buckets", payload)
 
-    def __get_recent_buckets(self) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
-        """返回今日与昨日的奖品分布汇总。"""
-        today = datetime.now().strftime("%Y-%m-%d")
-        yesterday = (datetime.now() - timedelta(days=1)).strftime("%Y-%m-%d")
-        today_prizes: Dict[str, Dict[str, Any]] = {}
-        yesterday_prizes: Dict[str, Dict[str, Any]] = {}
-        for key, bucket in self.__get_buckets().items():
-            if key.startswith(today):
-                target = today_prizes
-            elif key.startswith(yesterday):
-                target = yesterday_prizes
-            else:
-                continue
-            for stat in bucket.prizes.values():
-                item = target.setdefault(
-                    stat.name,
-                    {
-                        "name": stat.name,
-                        "count": 0,
-                        "magic": 0,
-                        "converted_count": 0,
-                        "converted_magic": 0,
-                    },
-                )
-                item["count"] += stat.count
-                item["magic"] += stat.magic
-                item["converted_count"] += stat.converted_count
-                item["converted_magic"] += stat.converted_magic
-        return (
-            self.__counter_to_items(today_prizes),
-            self.__counter_to_items(yesterday_prizes),
-        )
-
-    @staticmethod
-    def __counter_to_items(counter: Dict[str, Dict[str, Any]]) -> List[Dict[str, Any]]:
-        """把奖品计数字典转换为按数量降序的列表。"""
-        if not counter:
-            return [{"name": "无记录", "count": 0}]
-        return sorted(
-            counter.values(),
-            key=lambda item: item.get("count") or 0,
-            reverse=True,
-        )
-
     def __get_user_info(self) -> Dict[str, str]:
         """读取并缓存站点账户信息。"""
         cached = self.get_data("user_info")
@@ -1058,88 +941,6 @@ class CbgLuckyWheel(_PluginBase):
         ]
 
     @staticmethod
-    def __summary_grid(items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-        """构造奖品分布的标签网格。"""
-        if not items or (len(items) == 1 and items[0].get("name") == "无记录"):
-            return [
-                {
-                    "component": "VCol",
-                    "props": {"cols": 12},
-                    "content": [
-                        {
-                            "component": "div",
-                            "props": {"class": "text-caption text-medium-emphasis"},
-                            "text": "暂无数据",
-                        }
-                    ],
-                }
-            ]
-        return [
-            {
-                "component": "VCol",
-                "props": {"cols": 12, "sm": 6, "md": 4},
-                "content": [
-                    {
-                        "component": "VChip",
-                        "props": {
-                            "variant": "tonal",
-                            "color": "primary",
-                            "class": "ma-1",
-                        },
-                        "text": f"{item.get('name')} x {item.get('count')}",
-                    },
-                    *(
-                        [
-                            {
-                                "component": "div",
-                                "props": {
-                                    "class": "text-caption text-medium-emphasis ma-1",
-                                },
-                                "text": (
-                                    f"其中 {item.get('converted_count')} 个折算为 "
-                                    f"{item.get('converted_magic', 0):,} 魔力"
-                                ),
-                            }
-                        ]
-                        if item.get("converted_count")
-                        else []
-                    ),
-                ],
-            }
-            for item in items[:12]
-        ]
-
-    @staticmethod
-    def __summary_chart(title: str, items: List[Dict[str, Any]]) -> Dict[str, Any]:
-        """构造奖品分布饼图。"""
-        chart_items = [
-            item
-            for item in items
-            if isinstance(item.get("count"), (int, float)) and item.get("count") > 0
-        ]
-        if not chart_items:
-            return {
-                "component": "div",
-                "props": {"class": "text-center pa-4 text-medium-emphasis"},
-                "text": "暂无数据",
-            }
-        return {
-            "component": "VApexChart",
-            "props": {
-                "height": 260,
-                "options": {
-                    "chart": {"type": "pie"},
-                    "labels": [item.get("name") for item in chart_items],
-                    "title": {"text": title},
-                    "legend": {"show": True, "position": "bottom"},
-                    "plotOptions": {"pie": {"expandOnClick": False}},
-                    "noData": {"text": "暂无数据"},
-                },
-                "series": [item.get("count") for item in chart_items],
-            },
-        }
-
-    @staticmethod
     def __build_earning_breakdown(buckets: List[HourBucket]) -> List[Dict[str, Any]]:
         """构造收益构成明细。
 
@@ -1160,6 +961,101 @@ class CbgLuckyWheel(_PluginBase):
             CbgLuckyWheel.__info_col("🎫 抽奖消耗", f"-{spent:,}"),
             CbgLuckyWheel.__info_col("📈 净收益", f"{face_magic + converted_magic - spent:,}"),
         ]
+
+    @staticmethod
+    def __build_hourly_magic_section(buckets: List[HourBucket]) -> Dict[str, Any]:
+        """构造按小时统计魔力值的分节。
+
+        只统计魔力值相关数据：每小时的收益合计、抽奖消耗与净收益，
+        以及该小时抽了多少次、中奖多少次。
+        """
+        rows = CbgLuckyWheel.__build_hourly_rows(buckets)
+        table = {
+            "component": "VTable",
+            "props": {"density": "compact"},
+            "content": [
+                {
+                    "component": "thead",
+                    "content": [
+                        {
+                            "component": "tr",
+                            "content": [
+                                {"component": "th", "text": "小时"},
+                                {"component": "th", "text": "抽奖次数"},
+                                {"component": "th", "text": "中奖次数"},
+                                {"component": "th", "text": "收益合计"},
+                                {"component": "th", "text": "抽奖消耗"},
+                                {"component": "th", "text": "净收益"},
+                            ],
+                        }
+                    ],
+                },
+                {"component": "tbody", "content": rows},
+            ],
+        }
+        return {
+            "component": "VExpansionPanels",
+            "props": {"variant": "accordion", "multiple": True},
+            "content": [
+                {
+                    "component": "VExpansionPanel",
+                    "content": [
+                        {
+                            "component": "VExpansionPanelTitle",
+                            "content": [
+                                {
+                                    "component": "div",
+                                    "props": {"class": "d-flex align-center"},
+                                    "content": [
+                                        {"component": "span", "text": "💎 按小时统计（魔力值）"},
+                                        {"component": "VSpacer"},
+                                        {
+                                            "component": "VChip",
+                                            "props": {
+                                                "size": "x-small",
+                                                "variant": "tonal",
+                                                "color": "primary",
+                                            },
+                                            "text": f"{len(buckets)} 个小时",
+                                        },
+                                    ],
+                                }
+                            ],
+                        },
+                        {
+                            "component": "VExpansionPanelText",
+                            "content": [table] if buckets else [
+                                {
+                                    "component": "div",
+                                    "props": {"class": "text-medium-emphasis"},
+                                    "text": "暂无数据",
+                                }
+                            ],
+                        },
+                    ],
+                }
+            ],
+        }
+
+    @staticmethod
+    def __build_hourly_rows(buckets: List[HourBucket]) -> List[Dict[str, Any]]:
+        """构造按小时统计的表格行，按小时倒序排列。"""
+        rows = []
+        for bucket in sorted(buckets, key=lambda item: item.hour, reverse=True):
+            spent = bucket.magic_spent or bucket.draw_count * COST_MAGIC_POINT
+            net = bucket.magic_gain - spent
+            rows.append({
+                "component": "tr",
+                "content": [
+                    {"component": "td", "text": bucket.hour or "-"},
+                    {"component": "td", "text": f"{bucket.draw_count:,}"},
+                    {"component": "td", "text": f"{bucket.win_count:,}"},
+                    {"component": "td", "text": f"+{bucket.magic_gain:,}"},
+                    {"component": "td", "text": f"-{spent:,}"},
+                    {"component": "td", "text": f"{net:,}"},
+                ],
+            })
+        return rows
 
     @staticmethod
     def __build_history_section(records: List[Dict[str, Any]]) -> Dict[str, Any]:
