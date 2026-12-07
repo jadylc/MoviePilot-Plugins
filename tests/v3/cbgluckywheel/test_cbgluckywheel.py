@@ -875,7 +875,7 @@ def test_cookie_falls_back_to_site_managed_value():
 
 
 def test_history_groups_same_size_batches():
-    """相同批次的抽奖记录合并成一行。"""
+    """同一小时内相同批次的记录合并成一行。"""
     module = load_plugin()
     reset_stubs()
 
@@ -886,21 +886,47 @@ def test_history_groups_same_size_batches():
     ]
 
     groups = module.CbgLuckyWheel._CbgLuckyWheel__group_history(records)
-    assert set(groups) == {2, 3}
-    assert groups[2]["batches"] == 2
-    assert groups[2]["draws"] == 4
-    assert groups[3]["batches"] == 1
-    assert groups[3]["draws"] == 3
+    # 两批 2 抽同属 10 点 -> 一组；3 抽在 11 点 -> 另一组
+    assert len(groups) == 2
+    by_key = {(g["hour"], g["size"]): g for g in groups}
+    assert by_key[("2026-12-07 10", 2)]["batches"] == 2
+    assert by_key[("2026-12-07 10", 2)]["draws"] == 4
+    assert by_key[("2026-12-07 11", 3)]["batches"] == 1
+    assert by_key[("2026-12-07 11", 3)]["draws"] == 3
 
     rows = module.CbgLuckyWheel._CbgLuckyWheel__build_group_rows(groups)
     assert len(rows) == 2
-    # 较大的批次排在前面
-    assert rows[0]["content"][0]["text"] == "3 抽"
-    assert rows[0]["content"][1]["text"] == 1
-    assert rows[1]["content"][0]["text"] == "2 抽"
-    assert rows[1]["content"][1]["text"] == 2
-    assert rows[1]["content"][2]["text"] == 4
-    assert "魔力值1000 x 2" in rows[1]["content"][3]["text"]
+    # 小时倒序：11 点在前
+    assert rows[0]["content"][0]["text"] == "2026-12-07 11"
+    assert rows[0]["content"][1]["text"] == "3 抽"
+    assert rows[1]["content"][0]["text"] == "2026-12-07 10"
+    assert rows[1]["content"][1]["text"] == "2 抽"
+    assert rows[1]["content"][2]["text"] == 2
+    assert rows[1]["content"][3]["text"] == 4
+    assert "魔力值1000 x 2" in rows[1]["content"][4]["text"]
+
+
+def test_history_groups_do_not_collapse_across_hours():
+    """跨小时的连续批次不会被合并成一行。"""
+    module = load_plugin()
+    reset_stubs()
+
+    # 500 批 100 连，每批都在不同分钟、跨 9 个小时
+    records = [
+        {
+            "time": f"2026-12-07 {10 + i // 60:02d}:{i % 60:02d}:00",
+            "prize_ids": [1] * 100,
+            "magic_gain": 100000,
+        }
+        for i in range(500)
+    ]
+
+    groups = module.CbgLuckyWheel._CbgLuckyWheel__group_history(records)
+    # 按小时切成多组，而不是全部塌成一组
+    assert len(groups) > 1
+    assert {g["hour"] for g in groups} == {
+        f"2026-12-07 {hour:02d}" for hour in range(10, 19)
+    }
 
 
 def test_history_group_marks_converted_prizes():
@@ -918,10 +944,10 @@ def test_history_group_marks_converted_prizes():
     ]
 
     groups = module.CbgLuckyWheel._CbgLuckyWheel__group_history(records)
-    assert groups[2]["converted_count"] == 1
+    assert groups[0]["converted_count"] == 1
 
     rows = module.CbgLuckyWheel._CbgLuckyWheel__build_group_rows(groups)
-    detail = rows[0]["content"][3]["text"]
+    detail = rows[0]["content"][4]["text"]
     assert "其中 1 个折算为魔力" in detail
 
 
@@ -971,16 +997,41 @@ def test_hourly_magic_section_lists_each_hour():
     assert isinstance(text_node["content"], list) and text_node["content"]
     table = text_node["content"][0]
     headers = [c["text"] for c in table["content"][0]["content"][0]["content"]]
-    assert headers == ["小时", "抽奖次数", "中奖次数", "收益合计", "抽奖消耗", "净收益"]
+    assert headers == ["小时", "抽奖次数", "面额收益", "折算获得", "抽奖消耗", "净收益"]
 
     rows = table["content"][1]["content"]
     assert len(rows) == 2
     # 倒序：10 点在 09 点前面
     assert rows[0]["content"][0]["text"] == "2026-12-07 10"
-    # 每批 1000+2000=3000，两轮共 6000；消耗 2*2*2000=8000
-    assert rows[0]["content"][3]["text"] == "+6,000"
+    # 每轮 1000+2000=3000，两轮面额 6000；无折算；消耗 2*2*2000=8000
+    assert rows[0]["content"][2]["text"] == "+6,000"
+    assert rows[0]["content"][3]["text"] == "+0"
     assert rows[0]["content"][4]["text"] == "-8,000"
     assert rows[0]["content"][5]["text"] == "-2,000"
+
+
+def test_hourly_magic_section_counts_converted_magic():
+    """按小时统计把站点折算的魔力单列一列，并计入净收益。"""
+    module = load_plugin()
+    stats = load_stats()
+    reset_stubs()
+
+    bucket = stats.HourBucket("2026-12-07 10")
+    # 2 个 VIP 折算 10 万，加 1 个魔力值1000
+    bucket.add([5, 5, 1], converted=True)
+    bucket.add_spent(3 * 2000)
+
+    section = module.CbgLuckyWheel._CbgLuckyWheel__build_hourly_magic_section([bucket])
+    table = next(
+        node
+        for node in section["content"][0]["content"]
+        if node["component"] == "VExpansionPanelText"
+    )["content"][0]
+    row = table["content"][1]["content"][0]["content"]
+    assert row[2]["text"] == "+1,000"      # 面额
+    assert row[3]["text"] == "+100,000"    # 折算
+    assert row[4]["text"] == "-6,000"      # 消耗
+    assert row[5]["text"] == "95,000"      # 净收益 = 1000 + 100000 - 6000
 
 
 def test_hourly_magic_section_empty():

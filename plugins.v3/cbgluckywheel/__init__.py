@@ -6,6 +6,7 @@
 
 import random
 import threading
+from collections import OrderedDict
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -104,7 +105,7 @@ class CbgLuckyWheel(_PluginBase):
     # 插件图标
     plugin_icon = "statistic.png"
     # 插件版本
-    plugin_version = "1.7.0"
+    plugin_version = "1.8.0"
     # 插件作者
     plugin_author = "Jadylc"
     # 作者主页
@@ -919,7 +920,7 @@ class CbgLuckyWheel(_PluginBase):
             total += bucket.draw_count
             win += bucket.win_count
             magic_gain += bucket.magic_gain
-            spent += bucket.magic_spent
+            spent += bucket.magic_spent or bucket.draw_count * COST_MAGIC_POINT
             for stat in bucket.prizes.values():
                 converted_count += stat.converted_count
                 converted_magic += stat.converted_magic
@@ -951,7 +952,7 @@ class CbgLuckyWheel(_PluginBase):
         converted_magic = 0
         spent = 0
         for bucket in buckets:
-            spent += bucket.magic_spent
+            spent += bucket.magic_spent or bucket.draw_count * COST_MAGIC_POINT
             for stat in bucket.prizes.values():
                 face_magic += stat.magic
                 converted_magic += stat.converted_magic
@@ -966,8 +967,8 @@ class CbgLuckyWheel(_PluginBase):
     def __build_hourly_magic_section(buckets: List[HourBucket]) -> Dict[str, Any]:
         """构造按小时统计魔力值的分节。
 
-        只统计魔力值相关数据：每小时的收益合计、抽奖消耗与净收益，
-        以及该小时抽了多少次、中奖多少次。
+        只统计魔力值相关数据：每小时的奖品面额、折算获得、抽奖消耗与净收益，
+        以及该小时抽了多少次、中奖多少次。折算金额已计入净收益。
         """
         rows = CbgLuckyWheel.__build_hourly_rows(buckets)
         table = {
@@ -982,8 +983,8 @@ class CbgLuckyWheel(_PluginBase):
                             "content": [
                                 {"component": "th", "text": "小时"},
                                 {"component": "th", "text": "抽奖次数"},
-                                {"component": "th", "text": "中奖次数"},
-                                {"component": "th", "text": "收益合计"},
+                                {"component": "th", "text": "面额收益"},
+                                {"component": "th", "text": "折算获得"},
                                 {"component": "th", "text": "抽奖消耗"},
                                 {"component": "th", "text": "净收益"},
                             ],
@@ -1043,14 +1044,16 @@ class CbgLuckyWheel(_PluginBase):
         rows = []
         for bucket in sorted(buckets, key=lambda item: item.hour, reverse=True):
             spent = bucket.magic_spent or bucket.draw_count * COST_MAGIC_POINT
-            net = bucket.magic_gain - spent
+            face_magic = sum(stat.magic for stat in bucket.prizes.values())
+            converted_magic = sum(stat.converted_magic for stat in bucket.prizes.values())
+            net = face_magic + converted_magic - spent
             rows.append({
                 "component": "tr",
                 "content": [
                     {"component": "td", "text": bucket.hour or "-"},
                     {"component": "td", "text": f"{bucket.draw_count:,}"},
-                    {"component": "td", "text": f"{bucket.win_count:,}"},
-                    {"component": "td", "text": f"+{bucket.magic_gain:,}"},
+                    {"component": "td", "text": f"+{face_magic:,}"},
+                    {"component": "td", "text": f"+{converted_magic:,}"},
                     {"component": "td", "text": f"-{spent:,}"},
                     {"component": "td", "text": f"{net:,}"},
                 ],
@@ -1076,6 +1079,7 @@ class CbgLuckyWheel(_PluginBase):
                         {
                             "component": "tr",
                             "content": [
+                                {"component": "th", "text": "小时"},
                                 {"component": "th", "text": "每批抽数"},
                                 {"component": "th", "text": "批数"},
                                 {"component": "th", "text": "累计抽数"},
@@ -1087,7 +1091,7 @@ class CbgLuckyWheel(_PluginBase):
                 {"component": "tbody", "content": rows},
             ],
         }
-        total_batches = sum(group["batches"] for group in groups.values())
+        total_batches = sum(group["batches"] for group in groups)
         return {
             "component": "VExpansionPanels",
             "props": {"variant": "accordion", "multiple": True},
@@ -1133,19 +1137,26 @@ class CbgLuckyWheel(_PluginBase):
         }
 
     @staticmethod
-    def __group_history(records: List[Dict[str, Any]]) -> Dict[int, Dict[str, Any]]:
-        """按每批抽奖次数把记录分组。
+    def __group_history(records: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """按「自然小时 + 每批抽数」把记录分组。
+
+        只用每批抽数分组会让连续的 100 连全部塌成一行、时间线丢失，
+        因此再按小时切分，既能合并同质批次，又保留时间维度。
 
         :param records: 抽奖记录列表
-        :return: 以每批抽数为键的分组信息
+        :return: 分组信息列表，按小时倒序、同一小时内按每批抽数倒序
         """
-        groups: Dict[int, Dict[str, Any]] = {}
+        ordered: "OrderedDict[Tuple[str, int], Dict[str, Any]]" = OrderedDict()
         for record in records:
             prize_ids = record.get("prize_ids") or []
             size = len(prize_ids)
-            group = groups.get(size)
+            stamp = str(record.get("time") or "")
+            hour = stamp[:13] if len(stamp) >= 13 else stamp
+            key = (hour, size)
+            group = ordered.get(key)
             if group is None:
                 group = {
+                    "hour": hour,
                     "size": size,
                     "batches": 0,
                     "draws": 0,
@@ -1153,7 +1164,7 @@ class CbgLuckyWheel(_PluginBase):
                     "converted_count": 0,
                     "prizes": {},
                 }
-                groups[size] = group
+                ordered[key] = group
             group["batches"] += 1
             group["draws"] += size
             converted = is_vip_converted(record.get("extra_message"))
@@ -1164,14 +1175,17 @@ class CbgLuckyWheel(_PluginBase):
                 if converted and prize.converted_magic:
                     group["converted_count"] += 1
                 group["prizes"][prize.name] = group["prizes"].get(prize.name, 0) + 1
-        return groups
+        return list(ordered.values())
 
     @staticmethod
-    def __build_group_rows(groups: Dict[int, Dict[str, Any]]) -> List[Dict[str, Any]]:
-        """构造分组后的抽奖记录表格行。"""
+    def __build_group_rows(groups: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """构造分组后的抽奖记录表格行，按小时倒序、批次规模倒序排列。"""
         rows = []
-        for size in sorted(groups, reverse=True):
-            group = groups[size]
+        for group in sorted(
+            groups,
+            key=lambda item: (item["hour"], item["size"]),
+            reverse=True,
+        ):
             prizes = group["prizes"]
             detail = "、".join(
                 f"{name} x {count}"
@@ -1183,7 +1197,8 @@ class CbgLuckyWheel(_PluginBase):
             rows.append({
                 "component": "tr",
                 "content": [
-                    {"component": "td", "text": f"{size} 抽"},
+                    {"component": "td", "text": group["hour"] or "-"},
+                    {"component": "td", "text": f"{group['size']} 抽"},
                     {"component": "td", "text": group["batches"]},
                     {"component": "td", "text": group["draws"]},
                     {"component": "td", "text": detail or "无"},
