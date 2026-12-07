@@ -7,7 +7,7 @@
 站点未返回余额时，才退回到按奖品面额推算。
 """
 
-from collections import Counter, OrderedDict
+from collections import OrderedDict
 from datetime import datetime
 from typing import Any, Dict, Iterable, List, Optional
 
@@ -87,10 +87,32 @@ class PrizeStat:
         self.name = name
         self.count = count
         self.magic = magic
+        # 其中被站点折算成魔力值的次数
+        self.converted_count = 0
+        # 折算带来的魔力值合计
+        self.converted_magic = 0
 
     def to_dict(self) -> Dict[str, Any]:
         """转换为可持久化的字典。"""
-        return {"name": self.name, "count": self.count, "magic": self.magic}
+        return {
+            "name": self.name,
+            "count": self.count,
+            "magic": self.magic,
+            "converted_count": self.converted_count,
+            "converted_magic": self.converted_magic,
+        }
+
+    @staticmethod
+    def from_dict(data: Dict[str, Any]) -> "PrizeStat":
+        """从持久化字典还原奖品统计。"""
+        stat = PrizeStat(
+            str(data.get("name") or ""),
+            int(data.get("count") or 0),
+            int(data.get("magic") or 0),
+        )
+        stat.converted_count = int(data.get("converted_count") or 0)
+        stat.converted_magic = int(data.get("converted_magic") or 0)
+        return stat
 
 
 class HourBucket:
@@ -119,9 +141,10 @@ class HourBucket:
             self.draw_count += 1
             if prize.win:
                 self.win_count += 1
+            is_converted = bool(converted and prize.converted_magic)
             if prize.kind == "magic":
                 self.magic_gain += prize.magic
-            elif converted and prize.converted_magic:
+            elif is_converted:
                 self.magic_gain += prize.converted_magic
             stat = self.prizes.get(prize.name)
             if stat is None:
@@ -130,6 +153,9 @@ class HourBucket:
             stat.count += 1
             if prize.kind == "magic":
                 stat.magic += prize.magic
+            elif is_converted:
+                stat.converted_count += 1
+                stat.converted_magic += prize.converted_magic
 
     def add_spent(self, spent: int) -> None:
         """累加本小时实际消耗的魔力值。"""
@@ -166,16 +192,10 @@ class HourBucket:
                 if not isinstance(item, dict):
                     continue
                 try:
-                    count = int(item.get("count") or 0)
+                    stat = PrizeStat.from_dict(item)
                 except (TypeError, ValueError):
-                    count = 0
-                try:
-                    magic = int(item.get("magic") or 0)
-                except (TypeError, ValueError):
-                    magic = 0
-                bucket.prizes[str(item.get("name") or "")] = PrizeStat(
-                    str(item.get("name") or ""), count, magic
-                )
+                    continue
+                bucket.prizes[stat.name] = stat
         return bucket
 
 
@@ -198,7 +218,8 @@ class SpinSession:
         self.magic_spent = 0
         # 上一次抽奖后的站点余额
         self.last_balance: Optional[float] = None
-        self.prize_counter: Counter = Counter()
+        # 奖品名称到统计对象的映射，保留折算信息
+        self.prize_stats: "OrderedDict[str, PrizeStat]" = OrderedDict()
         self.records: List[SpinRecord] = []
         self.extra_messages: List[str] = []
 
@@ -227,12 +248,20 @@ class SpinSession:
             self.draw_count += 1
             if prize.win:
                 self.win_count += 1
+            is_converted = bool(converted and prize.converted_magic)
             if prize.kind == "magic":
                 magic_gain += prize.magic
-            elif converted and prize.converted_magic:
-                # 站点说明本次有奖品被折算成魔力值，估算收益需一并计入
+            elif is_converted:
+                # 站点说明本次有奖品被折算成魔力值，收益需一并计入
                 magic_gain += prize.converted_magic
-            self.prize_counter[prize.name] += 1
+            self.prize_stats.setdefault(prize.name, PrizeStat(prize.name))
+            stat = self.prize_stats[prize.name]
+            stat.count += 1
+            if prize.kind == "magic":
+                stat.magic += prize.magic
+            elif is_converted:
+                stat.converted_count += 1
+                stat.converted_magic += prize.converted_magic
         self.magic_gain += magic_gain
         self.magic_spent += count * COST_MAGIC_POINT
 
@@ -295,11 +324,31 @@ class SpinSession:
         return delta == self.net_magic
 
     def prize_summary(self) -> List[Dict[str, Any]]:
-        """按中奖次数降序返回奖品分布。"""
+        """按中奖次数降序返回奖品分布，附带折算信息。"""
         return [
-            {"name": name, "count": count}
-            for name, count in self.prize_counter.most_common()
+            {
+                "name": stat.name,
+                "count": stat.count,
+                "magic": stat.magic,
+                "converted_count": stat.converted_count,
+                "converted_magic": stat.converted_magic,
+            }
+            for stat in sorted(
+                self.prize_stats.values(),
+                key=lambda item: item.count,
+                reverse=True,
+            )
         ]
+
+    @property
+    def converted_magic_total(self) -> int:
+        """本次会话中被站点折算成魔力值的合计金额。"""
+        return sum(stat.converted_magic for stat in self.prize_stats.values())
+
+    @property
+    def converted_count_total(self) -> int:
+        """本次会话中被折算的奖品数量。"""
+        return sum(stat.converted_count for stat in self.prize_stats.values())
 
     def win_detail(self) -> List[str]:
         """返回所有中奖奖品的多行明细文本。"""
@@ -339,6 +388,8 @@ def summarize_bucket(bucket: Optional[HourBucket]) -> Dict[str, Any]:
             "magic_spent": 0,
             "net_magic": 0,
             "exact": False,
+            "converted_count": 0,
+            "converted_magic": 0,
             "prizes": [],
         }
     magic_spent = bucket.magic_spent or bucket.draw_count * COST_MAGIC_POINT
@@ -350,5 +401,7 @@ def summarize_bucket(bucket: Optional[HourBucket]) -> Dict[str, Any]:
         "magic_spent": magic_spent,
         "net_magic": bucket.magic_gain - magic_spent,
         "exact": False,
+        "converted_count": sum(stat.converted_count for stat in bucket.prizes.values()),
+        "converted_magic": sum(stat.converted_magic for stat in bucket.prizes.values()),
         "prizes": [stat.to_dict() for stat in bucket.prizes.values()],
     }

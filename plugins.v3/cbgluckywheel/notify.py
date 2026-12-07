@@ -2,8 +2,8 @@
 
 把统计结果渲染为不同场景的通知文本，插件主类只负责调用发送。
 
-净收益优先采用站点余额差值（权威口径），并标明数据来源；
-站点未返回余额时退回按奖品面额推算，标注为估算值。
+报告会把被站点折算的奖品单独标出，例如等级达标时 VIP 被折算为 5 万魔力，
+这样能看清收益里有多少来自折算而不是奖品本身。
 """
 
 from typing import Any, Dict, List
@@ -27,17 +27,35 @@ def _net_label(exact: bool) -> str:
 
 
 def _prize_lines(prizes: List[Dict[str, Any]], limit: int = 12) -> str:
-    """把奖品分布渲染为多行文本。"""
+    """把奖品分布渲染为多行文本。
+
+    被折算的奖品会标注折算次数与折算金额。
+    """
     if not prizes:
         return "  无"
     lines = []
     for item in prizes[:limit]:
         name = item.get("name") or "未知"
         count = item.get("count") or 0
-        lines.append(f"  {name} x {count}")
+        converted_count = item.get("converted_count") or 0
+        converted_magic = item.get("converted_magic") or 0
+        if converted_count:
+            lines.append(
+                f"  {name} x {count}（其中 {converted_count} 个折算为 "
+                f"{_format_magic(converted_magic)} 魔力）"
+            )
+        else:
+            lines.append(f"  {name} x {count}")
     if len(prizes) > limit:
         lines.append(f"  等共 {len(prizes)} 种奖品")
     return "\n".join(lines)
+
+
+def _converted_line(converted_count: int, converted_magic: int) -> str:
+    """生成折算说明行，没有折算时返回空文本。"""
+    if not converted_count:
+        return ""
+    return f"  折算收益：{converted_count} 个奖品折算为 {_format_magic(converted_magic)} 魔力\n"
 
 
 def _extra_message_lines(messages: List[str]) -> str:
@@ -62,6 +80,7 @@ def build_hour_report(bucket: HourBucket) -> str:
         f"  获得魔力：{_format_magic(summary['magic_gain'])}\n"
         f"  消耗魔力：{_format_magic(summary['magic_spent'])}\n"
         f"  净收益：{_format_magic(summary['net_magic'])}{_net_label(exact)}\n"
+        f"{_converted_line(summary.get('converted_count', 0), summary.get('converted_magic', 0))}"
         f"  奖品分布：\n{_prize_lines(summary['prizes'])}"
     )
     return text
@@ -80,6 +99,7 @@ def build_task_report(session: SpinSession) -> str:
         f"  获得魔力：{_format_magic(session.magic_gain)}\n"
         f"  消耗魔力：{_format_magic(session.magic_spent)}\n"
         f"  净收益：{_format_magic(session.net_magic)}{_net_label(session.net_magic_is_exact)}\n"
+        f"{_converted_line(session.converted_count_total, session.converted_magic_total)}"
         f"  奖品分布：\n{_prize_lines(session.prize_summary())}"
     )
     extra = _extra_message_lines(session.extra_messages)
@@ -101,6 +121,7 @@ def build_stop_report(session: SpinSession, reason: str) -> str:
         f"  获得魔力：{_format_magic(session.magic_gain)}\n"
         f"  消耗魔力：{_format_magic(session.magic_spent)}\n"
         f"  净收益：{_format_magic(session.net_magic)}{_net_label(session.net_magic_is_exact)}\n"
+        f"{_converted_line(session.converted_count_total, session.converted_magic_total)}"
         f"  奖品分布：\n{_prize_lines(session.prize_summary())}"
     )
     extra = _extra_message_lines(session.extra_messages)
@@ -120,14 +141,30 @@ def build_daily_report(buckets: List[HourBucket]) -> str:
         total_draw * COST_MAGIC_POINT
     )
     total_net = total_gain - total_spent
+    converted_count = 0
+    converted_magic = 0
     counter: Dict[str, int] = {}
+    merged: Dict[str, Dict[str, Any]] = {}
     for bucket in buckets:
         for stat in bucket.prizes.values():
             counter[stat.name] = counter.get(stat.name, 0) + stat.count
-    prizes = [
-        {"name": name, "count": count}
-        for name, count in sorted(counter.items(), key=lambda item: item[1], reverse=True)
-    ]
+            converted_count += stat.converted_count
+            converted_magic += stat.converted_magic
+            item = merged.setdefault(
+                stat.name,
+                {
+                    "name": stat.name,
+                    "count": 0,
+                    "magic": 0,
+                    "converted_count": 0,
+                    "converted_magic": 0,
+                },
+            )
+            item["count"] += stat.count
+            item["magic"] += stat.magic
+            item["converted_count"] += stat.converted_count
+            item["converted_magic"] += stat.converted_magic
+    prizes = sorted(merged.values(), key=lambda item: item["count"], reverse=True)
     day = buckets[0].hour[:10] if buckets else ""
     return (
         f"📅 {day} 抽奖日报\n"
@@ -136,5 +173,6 @@ def build_daily_report(buckets: List[HourBucket]) -> str:
         f"  获得魔力：{_format_magic(total_gain)}\n"
         f"  消耗魔力：{_format_magic(total_spent)}\n"
         f"  净收益：{_format_magic(total_net)}{_net_label(False)}\n"
+        f"{_converted_line(converted_count, converted_magic)}"
         f"  奖品分布：\n{_prize_lines(prizes)}"
     )

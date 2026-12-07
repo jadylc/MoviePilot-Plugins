@@ -104,7 +104,7 @@ class CbgLuckyWheel(_PluginBase):
     # 插件图标
     plugin_icon = "statistic.png"
     # 插件版本
-    plugin_version = "1.3.0"
+    plugin_version = "1.4.0"
     # 插件作者
     plugin_author = "Jadylc"
     # 作者主页
@@ -898,10 +898,6 @@ class CbgLuckyWheel(_PluginBase):
     # 数据存取
     # ------------------------------------------------------------------
 
-    def __save_record(self, record: SpinRecord) -> None:
-        """保存一条抽奖记录。"""
-        self.__save_records([record])
-
     def __save_records(self, records: List[SpinRecord]) -> None:
         """批量保存抽奖记录，最新的排在最前。
 
@@ -939,35 +935,49 @@ class CbgLuckyWheel(_PluginBase):
         payload = {key: bucket.to_dict() for key, bucket in buckets.items()}
         self.save_data("hour_buckets", payload)
 
-    def __get_recent_buckets(self) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    def __get_recent_buckets(self) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
         """返回今日与昨日的奖品分布汇总。"""
         today = datetime.now().strftime("%Y-%m-%d")
         yesterday = (datetime.now() - timedelta(days=1)).strftime("%Y-%m-%d")
-        today_prizes: Dict[str, int] = {}
-        yesterday_prizes: Dict[str, int] = {}
+        today_prizes: Dict[str, Dict[str, Any]] = {}
+        yesterday_prizes: Dict[str, Dict[str, Any]] = {}
         for key, bucket in self.__get_buckets().items():
-            target = today_prizes if key.startswith(today) else None
-            if target is None:
-                if key.startswith(yesterday):
-                    target = yesterday_prizes
-                else:
-                    continue
+            if key.startswith(today):
+                target = today_prizes
+            elif key.startswith(yesterday):
+                target = yesterday_prizes
+            else:
+                continue
             for stat in bucket.prizes.values():
-                target[stat.name] = target.get(stat.name, 0) + stat.count
+                item = target.setdefault(
+                    stat.name,
+                    {
+                        "name": stat.name,
+                        "count": 0,
+                        "magic": 0,
+                        "converted_count": 0,
+                        "converted_magic": 0,
+                    },
+                )
+                item["count"] += stat.count
+                item["magic"] += stat.magic
+                item["converted_count"] += stat.converted_count
+                item["converted_magic"] += stat.converted_magic
         return (
             self.__counter_to_items(today_prizes),
             self.__counter_to_items(yesterday_prizes),
         )
 
     @staticmethod
-    def __counter_to_items(counter: Dict[str, int]) -> List[Dict[str, Any]]:
+    def __counter_to_items(counter: Dict[str, Dict[str, Any]]) -> List[Dict[str, Any]]:
         """把奖品计数字典转换为按数量降序的列表。"""
         if not counter:
             return [{"name": "无记录", "count": 0}]
-        return [
-            {"name": name, "count": count}
-            for name, count in sorted(counter.items(), key=lambda item: item[1], reverse=True)
-        ]
+        return sorted(
+            counter.values(),
+            key=lambda item: item.get("count") or 0,
+            reverse=True,
+        )
 
     def __get_user_info(self) -> Dict[str, str]:
         """读取并缓存站点账户信息。"""
@@ -1021,13 +1031,15 @@ class CbgLuckyWheel(_PluginBase):
     def __build_statistics(records: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         """构造详情页顶部的统计卡片。
 
-        只统计插件自身产生的记录，站点同步记录不含奖品 ID，不计入收益。
-        收益口径与通知一致：奖品面额加站点说明的折算金额，再减去抽奖消耗。
+        只统计插件自身产生的记录，收益口径与通知一致：
+        奖品面额加站点说明的折算金额，再减去抽奖消耗。
         """
         total = 0
         win = 0
         magic_gain = 0
         spent = 0
+        converted_count = 0
+        converted_magic = 0
         for record in records:
             prize_ids = record.get("prize_ids") or []
             total += len(prize_ids)
@@ -1041,12 +1053,21 @@ class CbgLuckyWheel(_PluginBase):
                     magic_gain += prize.magic
                 elif converted and prize.converted_magic:
                     magic_gain += prize.converted_magic
-        return [
+                    converted_count += 1
+                    converted_magic += prize.converted_magic
+        stats = [
             CbgLuckyWheel.__info_col("🎯 抽奖次数", total),
             CbgLuckyWheel.__info_col("🏆 中奖次数", win),
             CbgLuckyWheel.__info_col("💎 获得魔力", f"{magic_gain:,}"),
             CbgLuckyWheel.__info_col("📉 净收益", f"{magic_gain - spent:,}"),
         ]
+        if converted_count:
+            stats.append(
+                CbgLuckyWheel.__info_col(
+                    "💱 折算收益", f"{converted_count} 个 / {converted_magic:,}"
+                )
+            )
+        return stats
 
     @staticmethod
     def __summary_grid(items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -1078,7 +1099,23 @@ class CbgLuckyWheel(_PluginBase):
                             "class": "ma-1",
                         },
                         "text": f"{item.get('name')} x {item.get('count')}",
-                    }
+                    },
+                    *(
+                        [
+                            {
+                                "component": "div",
+                                "props": {
+                                    "class": "text-caption text-medium-emphasis ma-1",
+                                },
+                                "text": (
+                                    f"其中 {item.get('converted_count')} 个折算为 "
+                                    f"{item.get('converted_magic', 0):,} 魔力"
+                                ),
+                            }
+                        ]
+                        if item.get("converted_count")
+                        else []
+                    ),
                 ],
             }
             for item in items[:12]
@@ -1136,10 +1173,17 @@ class CbgLuckyWheel(_PluginBase):
         rows = []
         for record in records[:PAGE_HISTORY_SIZE]:
             prize_ids = record.get("prize_ids") or []
+            converted = is_vip_converted(record.get("extra_message"))
             wins = []
+            converted_count = 0
             for prize_id in prize_ids:
                 prize = get_prize(prize_id)
-                if prize.win:
+                if not prize.win:
+                    continue
+                if converted and prize.converted_magic:
+                    wins.append(f"{prize.name}(折算{prize.converted_magic:,})")
+                    converted_count += 1
+                else:
                     wins.append(prize.name)
             rows.append({
                 "component": "tr",

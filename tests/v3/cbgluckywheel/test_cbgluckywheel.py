@@ -1024,6 +1024,88 @@ def test_hour_bucket_estimate_includes_vip_conversion():
     assert summary["net_magic"] == 101000 - 6000
 
 
+def test_report_shows_converted_prizes():
+    """报告中标出被站点折算的奖品与折算金额。"""
+    stats = load_stats()
+    notify = load_notify()
+
+    session = stats.SpinSession()
+    session.add(
+        [5, 5, 1, 7],
+        4,
+        magic_after=12592524.4,
+        extra_message="等级已达标，VIP奖励已自动折算为5万魔力",
+    )
+
+    text = notify.build_task_report(session)
+    # 单独的折算收益行
+    assert "折算收益：2 个奖品折算为 100,000 魔力" in text
+    # 奖品分布里标注折算
+    assert "VIP(7天) x 2（其中 2 个折算为 100,000 魔力）" in text
+    # 未折算的奖品不带标注
+    assert "魔力值1000 x 1" in text
+
+
+def test_report_without_conversion_has_no_converted_line():
+    """没有折算时报告不出现折算行。"""
+    stats = load_stats()
+    notify = load_notify()
+
+    session = stats.SpinSession()
+    session.add([1, 7], 2, magic_after=12592524.4)
+
+    text = notify.build_task_report(session)
+    assert "折算收益" not in text
+    assert "魔力值1000 x 1" in text
+
+
+def test_hour_report_shows_conversion():
+    """整点报告同样标出折算。"""
+    stats = load_stats()
+    notify = load_notify()
+
+    bucket = stats.HourBucket("2026-12-07 15")
+    bucket.add([5, 5], converted=True)
+    bucket.add_spent(2 * 2000)
+
+    text = notify.build_hour_report(bucket)
+    assert "折算收益：2 个奖品折算为 100,000 魔力" in text
+    assert "VIP(7天) x 2（其中 2 个折算为 100,000 魔力）" in text
+
+
+def test_prize_stat_tracks_conversion_separately():
+    """奖品统计区分折算次数与折算金额。"""
+    stats = load_stats()
+
+    bucket = stats.HourBucket("2026-12-07 15")
+    bucket.add([5, 5, 1], converted=True)
+    bucket.add_spent(3 * 2000)
+
+    stat = bucket.prizes["VIP(7天)"]
+    assert stat.count == 2
+    assert stat.converted_count == 2
+    assert stat.converted_magic == 100000
+    assert stat.magic == 0
+
+    summary = stats.summarize_bucket(bucket)
+    assert summary["converted_count"] == 2
+    assert summary["converted_magic"] == 100000
+
+
+def test_prize_stat_roundtrips_conversion():
+    """奖品统计的折算信息可无损持久化。"""
+    stats = load_stats()
+
+    bucket = stats.HourBucket("2026-12-07 15")
+    bucket.add([5, 5], converted=True)
+
+    restored = stats.HourBucket.from_dict(bucket.to_dict())
+    stat = restored.prizes["VIP(7天)"]
+    assert stat.count == 2
+    assert stat.converted_count == 2
+    assert stat.converted_magic == 100000
+
+
 # ----------------------------------------------------------------------
 # 测试辅助
 # ----------------------------------------------------------------------
