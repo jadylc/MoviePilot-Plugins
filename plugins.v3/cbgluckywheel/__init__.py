@@ -105,7 +105,7 @@ class CbgLuckyWheel(_PluginBase):
     # 插件图标
     plugin_icon = "statistic.png"
     # 插件版本
-    plugin_version = "1.8.0"
+    plugin_version = "1.9.0"
     # 插件作者
     plugin_author = "Jadylc"
     # 作者主页
@@ -911,7 +911,7 @@ class CbgLuckyWheel(_PluginBase):
         """
         total = 0
         win = 0
-        magic_gain = 0
+        face_magic = 0
         spent = 0
         converted_count = 0
         converted_magic = 0
@@ -919,14 +919,15 @@ class CbgLuckyWheel(_PluginBase):
         for bucket in buckets:
             total += bucket.draw_count
             win += bucket.win_count
-            magic_gain += bucket.magic_gain
             spent += bucket.magic_spent or bucket.draw_count * COST_MAGIC_POINT
+            face_magic += sum(stat.magic for stat in bucket.prizes.values())
+            converted_count += bucket.effective_converted_count()
+            converted_magic += bucket.effective_converted_magic()
             for stat in bucket.prizes.values():
-                converted_count += stat.converted_count
-                converted_magic += stat.converted_magic
                 prize = PRIZES_BY_NAME.get(stat.name)
                 kind = prize.kind if prize else "unknown"
                 prize_kinds[kind] = prize_kinds.get(kind, 0) + stat.count
+        magic_gain = face_magic + converted_magic
         return [
             CbgLuckyWheel.__info_col("🎯 抽奖次数", f"{total:,}"),
             CbgLuckyWheel.__info_col("🏆 中奖次数", f"{win:,}"),
@@ -953,9 +954,8 @@ class CbgLuckyWheel(_PluginBase):
         spent = 0
         for bucket in buckets:
             spent += bucket.magic_spent or bucket.draw_count * COST_MAGIC_POINT
-            for stat in bucket.prizes.values():
-                face_magic += stat.magic
-                converted_magic += stat.converted_magic
+            face_magic += sum(stat.magic for stat in bucket.prizes.values())
+            converted_magic += bucket.effective_converted_magic()
         return [
             CbgLuckyWheel.__info_col("💎 奖品面额", f"+{face_magic:,}"),
             CbgLuckyWheel.__info_col("💱 折算获得", f"+{converted_magic:,}"),
@@ -1045,7 +1045,7 @@ class CbgLuckyWheel(_PluginBase):
         for bucket in sorted(buckets, key=lambda item: item.hour, reverse=True):
             spent = bucket.magic_spent or bucket.draw_count * COST_MAGIC_POINT
             face_magic = sum(stat.magic for stat in bucket.prizes.values())
-            converted_magic = sum(stat.converted_magic for stat in bucket.prizes.values())
+            converted_magic = bucket.effective_converted_magic()
             net = face_magic + converted_magic - spent
             rows.append({
                 "component": "tr",

@@ -11,7 +11,7 @@ from collections import OrderedDict
 from datetime import datetime
 from typing import Any, Dict, Iterable, List, Optional
 
-from .constants import COST_MAGIC_POINT, get_prize, is_vip_converted
+from .constants import COST_MAGIC_POINT, PRIZES_BY_NAME, get_prize, is_vip_converted
 
 
 class SpinRecord:
@@ -129,6 +129,41 @@ class HourBucket:
         self.magic_gain = 0
         self.magic_spent = 0
         self.prizes: "OrderedDict[str, PrizeStat]" = OrderedDict()
+
+    def effective_converted_magic(self) -> int:
+        """返回该小时应计入收益的折算金额。
+
+        VIP 是否折算由站点账号等级决定，属于全量生效的规则。
+        早期版本的归档只对部分批次记录了折算字段，直接按已记录值累加
+        会让收益与全量计算的抽奖消耗口径不一致，净收益被系统性低估。
+        因此这里对「记为未折算的 VIP」也按站点规则补算折算金额。
+
+        :return: 计入收益的折算魔力值
+        """
+        total = 0
+        for stat in self.prizes.values():
+            total += stat.converted_magic
+            prize = PRIZES_BY_NAME.get(stat.name)
+            if prize is None or not prize.converted_magic:
+                continue
+            # 已记录的折算数量之外，剩余的同类奖品同样按站点规则折算
+            missing = stat.count - stat.converted_count
+            if missing > 0:
+                total += missing * prize.converted_magic
+        return total
+
+    def effective_converted_count(self) -> int:
+        """返回该小时应计入的折算奖品数量，口径同 :meth:`effective_converted_magic`。"""
+        total = 0
+        for stat in self.prizes.values():
+            total += stat.converted_count
+            prize = PRIZES_BY_NAME.get(stat.name)
+            if prize is None or not prize.converted_magic:
+                continue
+            missing = stat.count - stat.converted_count
+            if missing > 0:
+                total += missing
+        return total
 
     def add(self, prize_ids: Iterable[int], converted: bool = False) -> None:
         """把一次抽奖的奖品并入当前小时的统计。
@@ -393,15 +428,17 @@ def summarize_bucket(bucket: Optional[HourBucket]) -> Dict[str, Any]:
             "prizes": [],
         }
     magic_spent = bucket.magic_spent or bucket.draw_count * COST_MAGIC_POINT
+    face_magic = sum(stat.magic for stat in bucket.prizes.values())
+    converted_magic = bucket.effective_converted_magic()
     return {
         "hour": bucket.hour,
         "draw_count": bucket.draw_count,
         "win_count": bucket.win_count,
-        "magic_gain": bucket.magic_gain,
+        "magic_gain": face_magic + converted_magic,
         "magic_spent": magic_spent,
-        "net_magic": bucket.magic_gain - magic_spent,
+        "net_magic": face_magic + converted_magic - magic_spent,
         "exact": False,
-        "converted_count": sum(stat.converted_count for stat in bucket.prizes.values()),
-        "converted_magic": sum(stat.converted_magic for stat in bucket.prizes.values()),
+        "converted_count": bucket.effective_converted_count(),
+        "converted_magic": converted_magic,
         "prizes": [stat.to_dict() for stat in bucket.prizes.values()],
     }
