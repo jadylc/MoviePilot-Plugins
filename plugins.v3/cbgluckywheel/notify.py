@@ -18,8 +18,12 @@ def _format_magic(value: float) -> str:
 
 
 def _net_label(exact: bool) -> str:
-    """返回净收益的来源标注。"""
-    return "" if exact else "（估算）"
+    """返回净收益的来源标注。
+
+    收益口径为奖品面额加站点说明的折算金额，与站点余额一致，
+    因此不再附加来源标注，保留参数以便将来区分口径。
+    """
+    return ""
 
 
 def _prize_lines(prizes: List[Dict[str, Any]], limit: int = 12) -> str:
@@ -112,12 +116,10 @@ def build_daily_report(buckets: List[HourBucket]) -> str:
     total_draw = sum(bucket.draw_count for bucket in buckets)
     total_win = sum(bucket.win_count for bucket in buckets)
     total_gain = sum(bucket.magic_gain for bucket in buckets)
-    total_spent = sum(bucket.magic_spent for bucket in buckets)
-    exact = any(bucket.has_delta for bucket in buckets)
-    if exact:
-        total_net = sum(bucket.magic_delta for bucket in buckets)
-    else:
-        total_net = total_gain - (total_spent or total_draw * COST_MAGIC_POINT)
+    total_spent = sum(bucket.magic_spent for bucket in buckets) or (
+        total_draw * COST_MAGIC_POINT
+    )
+    total_net = total_gain - total_spent
     counter: Dict[str, int] = {}
     for bucket in buckets:
         for stat in bucket.prizes.values():
@@ -133,6 +135,6 @@ def build_daily_report(buckets: List[HourBucket]) -> str:
         f"  中奖次数：{total_win}\n"
         f"  获得魔力：{_format_magic(total_gain)}\n"
         f"  消耗魔力：{_format_magic(total_spent)}\n"
-        f"  净收益：{_format_magic(total_net)}{_net_label(exact)}\n"
+        f"  净收益：{_format_magic(total_net)}{_net_label(False)}\n"
         f"  奖品分布：\n{_prize_lines(prizes)}"
     )

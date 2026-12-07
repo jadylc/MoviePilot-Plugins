@@ -11,7 +11,7 @@ from collections import Counter, OrderedDict
 from datetime import datetime
 from typing import Any, Dict, Iterable, List, Optional
 
-from .constants import COST_MAGIC_POINT, get_prize
+from .constants import COST_MAGIC_POINT, get_prize, is_vip_converted
 
 
 class SpinRecord:
@@ -106,14 +106,14 @@ class HourBucket:
         self.win_count = 0
         self.magic_gain = 0
         self.magic_spent = 0
-        # 按站点余额差值累计的真实收益，站点未返回余额时保持 0
-        self.magic_delta = 0
-        # 是否已采集到站点余额差值
-        self.has_delta = False
         self.prizes: "OrderedDict[str, PrizeStat]" = OrderedDict()
 
-    def add(self, prize_ids: Iterable[int]) -> None:
-        """把一次抽奖的奖品并入当前小时的统计。"""
+    def add(self, prize_ids: Iterable[int], converted: bool = False) -> None:
+        """把一次抽奖的奖品并入当前小时的统计。
+
+        :param prize_ids: 本次抽中的奖品 ID 列表
+        :param converted: 本次是否有奖品被站点折算成魔力值
+        """
         for prize_id in prize_ids:
             prize = get_prize(prize_id)
             self.draw_count += 1
@@ -121,6 +121,8 @@ class HourBucket:
                 self.win_count += 1
             if prize.kind == "magic":
                 self.magic_gain += prize.magic
+            elif converted and prize.converted_magic:
+                self.magic_gain += prize.converted_magic
             stat = self.prizes.get(prize.name)
             if stat is None:
                 stat = PrizeStat(prize.name)
@@ -133,16 +135,6 @@ class HourBucket:
         """累加本小时实际消耗的魔力值。"""
         self.magic_spent += spent
 
-    def add_delta(self, delta: Optional[int]) -> None:
-        """累加一次抽奖带来的站点余额差值。
-
-        :param delta: 本次抽奖前后余额差，站点未返回余额时为 None
-        """
-        if delta is None:
-            return
-        self.magic_delta += delta
-        self.has_delta = True
-
     def to_dict(self) -> Dict[str, Any]:
         """转换为可持久化的字典。"""
         return {
@@ -151,8 +143,6 @@ class HourBucket:
             "win_count": self.win_count,
             "magic_gain": self.magic_gain,
             "magic_spent": self.magic_spent,
-            "magic_delta": self.magic_delta,
-            "has_delta": self.has_delta,
             "prizes": [stat.to_dict() for stat in self.prizes.values()],
         }
 
@@ -165,13 +155,11 @@ class HourBucket:
             ("win_count", 0),
             ("magic_gain", 0),
             ("magic_spent", 0),
-            ("magic_delta", 0),
         ):
             try:
                 setattr(bucket, key, int(data.get(key) or default))
             except (TypeError, ValueError):
                 setattr(bucket, key, default)
-        bucket.has_delta = bool(data.get("has_delta"))
         prizes = data.get("prizes")
         if isinstance(prizes, list):
             for item in prizes:
@@ -204,34 +192,15 @@ class SpinSession:
         """初始化空的会话统计。"""
         self.draw_count = 0
         self.win_count = 0
-        # 按奖品面额推算的魔力值收益
+        # 按奖品面额与站点折算说明累计的魔力值收益
         self.magic_gain = 0
         # 实际消耗的魔力值
         self.magic_spent = 0
-        # 按站点余额差值累计的真实收益
-        self.magic_delta = 0
-        # 是否已采集到站点余额差值
-        self.has_delta = False
         # 上一次抽奖后的站点余额
         self.last_balance: Optional[float] = None
-        # 抽奖前的余额基线，用于计算首批抽奖的收益
-        self.baseline: Optional[float] = None
         self.prize_counter: Counter = Counter()
         self.records: List[SpinRecord] = []
         self.extra_messages: List[str] = []
-
-    def set_baseline(self, balance: Optional[float]) -> None:
-        """设置抽奖前的余额基线。
-
-        有了基线之后，第一批抽奖也能算出真实的魔力值收益，
-        不必等第二批才有余额差值。
-
-        :param balance: 抽奖前的站点魔力值余额
-        """
-        if balance is None:
-            return
-        self.baseline = balance
-        self.last_balance = balance
 
     def add(
         self,
@@ -251,6 +220,7 @@ class SpinSession:
         :return: 本次抽奖的记录
         """
         stamp = time_str or datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        converted = is_vip_converted(extra_message)
         magic_gain = 0
         for prize_id in prize_ids:
             prize = get_prize(prize_id)
@@ -259,16 +229,14 @@ class SpinSession:
                 self.win_count += 1
             if prize.kind == "magic":
                 magic_gain += prize.magic
+            elif converted and prize.converted_magic:
+                # 站点说明本次有奖品被折算成魔力值，估算收益需一并计入
+                magic_gain += prize.converted_magic
             self.prize_counter[prize.name] += 1
         self.magic_gain += magic_gain
         self.magic_spent += count * COST_MAGIC_POINT
 
-        delta: Optional[int] = None
         if magic_after is not None:
-            if self.last_balance is not None:
-                delta = int(round(magic_after - self.last_balance))
-                self.magic_delta += delta
-                self.has_delta = True
             self.last_balance = magic_after
 
         record = SpinRecord(stamp, list(prize_ids), magic_gain, magic_after, extra_message)
@@ -281,32 +249,50 @@ class SpinSession:
     def net_magic(self) -> int:
         """本次会话扣除抽奖消耗后的魔力值净收益。
 
-        站点返回过余额时按余额差值计算，否则退回按奖品面额推算。
+        收益按奖品面额与站点说明的折算金额累加，再减去抽奖消耗。
+        站点等级达标时会把 VIP 折算成 5 万魔力，并通过 ``extra_message``
+        与抽奖记录告知，该金额已一并计入，因此与站点余额一致。
+
+        余额差值只作为交叉校验保留：首批抽奖没有基线，
+        直接用差值会丢失首批收益。
         """
-        if self.has_delta:
-            return self.magic_delta
         return self.magic_gain - self.magic_spent
 
     @property
     def net_magic_is_exact(self) -> bool:
-        """净收益是否来自站点余额差值这一权威口径。"""
-        return self.has_delta
+        """净收益是否与站点余额口径一致。
+
+        收益构成与站点余额一致，但批次之间若存在签到等其它魔力变动，
+        余额差值会包含这些额外变化，因此标注为估算。
+        """
+        return False
 
     @property
-    def last_delta(self) -> Optional[int]:
-        """最近一次抽奖带来的站点余额差值。
+    def balance_delta_total(self) -> Optional[int]:
+        """站点余额差值合计，用于与估算口径交叉校验。
 
-        站点未返回余额时返回 None；设置了抽奖前基线时首批也能得出差值。
+        以首个余额与最新余额之差计算；批次不足两批时没有差值。
         """
-        if not self.records:
+        balances = [
+            record.magic_after
+            for record in self.records
+            if record.magic_after is not None
+        ]
+        if len(balances) < 2:
             return None
-        current = self.records[-1].magic_after
-        if current is None:
+        return int(round(balances[-1] - balances[0]))
+
+    def estimate_matches_balance(self) -> Optional[bool]:
+        """校验估算口径与站点余额差值是否一致。
+
+        两者不一致通常意味着期间存在签到等其它魔力变动。
+
+        :return: 一致返回 True，不一致返回 False，缺少余额时返回 None
+        """
+        delta = self.balance_delta_total
+        if delta is None:
             return None
-        previous = self.records[-2].magic_after if len(self.records) >= 2 else self.baseline
-        if previous is None:
-            return None
-        return int(round(current - previous))
+        return delta == self.net_magic
 
     def prize_summary(self) -> List[Dict[str, Any]]:
         """按中奖次数降序返回奖品分布。"""
@@ -341,7 +327,8 @@ def hour_key(time_str: Optional[str] = None) -> str:
 def summarize_bucket(bucket: Optional[HourBucket]) -> Dict[str, Any]:
     """把小时归档转换为统计展示用的字典。
 
-    采集到站点余额差值时按差值计算净收益，否则按奖品面额推算。
+    收益口径与 ``SpinSession.net_magic`` 一致：
+    奖品面额加站点说明的折算金额，再减去抽奖消耗。
     """
     if bucket is None:
         return {
@@ -355,17 +342,13 @@ def summarize_bucket(bucket: Optional[HourBucket]) -> Dict[str, Any]:
             "prizes": [],
         }
     magic_spent = bucket.magic_spent or bucket.draw_count * COST_MAGIC_POINT
-    if bucket.has_delta:
-        net_magic = bucket.magic_delta
-    else:
-        net_magic = bucket.magic_gain - magic_spent
     return {
         "hour": bucket.hour,
         "draw_count": bucket.draw_count,
         "win_count": bucket.win_count,
         "magic_gain": bucket.magic_gain,
         "magic_spent": magic_spent,
-        "net_magic": net_magic,
-        "exact": bucket.has_delta,
+        "net_magic": bucket.magic_gain - magic_spent,
+        "exact": False,
         "prizes": [stat.to_dict() for stat in bucket.prizes.values()],
     }

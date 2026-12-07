@@ -31,6 +31,7 @@ from .constants import (
     SITE_DOMAIN,
     SUPPORTED_COUNTS,
     get_prize,
+    is_vip_converted,
 )
 from .notify import (
     build_daily_report,
@@ -105,7 +106,7 @@ class CbgLuckyWheel(_PluginBase):
     # 插件图标
     plugin_icon = "statistic.png"
     # 插件版本
-    plugin_version = "1.1.0"
+    plugin_version = "1.2.0"
     # 插件作者
     plugin_author = "Jadylc"
     # 作者主页
@@ -728,8 +729,6 @@ class CbgLuckyWheel(_PluginBase):
             )
             index = 0
             self.__sync_site_logs(client)
-            # 先取一次当前余额作为基线，让首批抽奖也能算出真实收益
-            session.set_baseline(self.__fetch_balance(client))
             while True:
                 if stop_event.is_set():
                     stop_reason = "任务被手动停止"
@@ -753,7 +752,7 @@ class CbgLuckyWheel(_PluginBase):
                     extra_message=result.extra_message,
                 )
                 self.__save_record(record)
-                self.__merge_bucket(record, session)
+                self.__merge_bucket(record)
                 if result.extra_message:
                     logger.info(f"  ℹ️ 站点说明：{result.extra_message}")
                 logger.info(
@@ -797,11 +796,10 @@ class CbgLuckyWheel(_PluginBase):
     # 归档与通知
     # ------------------------------------------------------------------
 
-    def __merge_bucket(self, record: SpinRecord, session: SpinSession) -> None:
+    def __merge_bucket(self, record: SpinRecord) -> None:
         """把抽奖记录并入对应自然小时的归档。
 
         :param record: 本次抽奖记录
-        :param session: 当前会话，用于取得站点余额差值
         """
         buckets = self.__get_buckets()
         key = hour_key(record.time)
@@ -809,9 +807,8 @@ class CbgLuckyWheel(_PluginBase):
         if bucket is None:
             bucket = HourBucket(key)
             buckets[key] = bucket
-        bucket.add(record.prize_ids)
+        bucket.add(record.prize_ids, converted=is_vip_converted(record.extra_message))
         bucket.add_spent(len(record.prize_ids) * COST_MAGIC_POINT)
-        bucket.add_delta(session.last_delta)
         self.__save_buckets(buckets)
 
     def __flush_hour_reports(self, final: bool = False) -> None:
@@ -1037,26 +1034,6 @@ class CbgLuckyWheel(_PluginBase):
             for name, count in sorted(counter.items(), key=lambda item: item[1], reverse=True)
         ]
 
-    def __fetch_balance(self, client: CbgLuckyWheelClient) -> Optional[float]:
-        """读取当前魔力值余额，用作抽奖前的收益基线。
-
-        :param client: 已建立的站点客户端
-        :return: 当前余额；读取失败时返回 None
-        """
-        try:
-            info = client.fetch_user_info()
-        except Exception as err:  # noqa: BLE001 - 基线读取失败不应中断抽奖
-            logger.warning(f"藏宝阁抽奖：读取余额基线失败：{err}")
-            return None
-        raw = str(info.get("bonus") or "").replace(",", "").strip()
-        if not raw:
-            return None
-        try:
-            return float(raw)
-        except ValueError:
-            logger.warning(f"藏宝阁抽奖：余额基线格式无法解析：{raw}")
-            return None
-
     def __get_site_total(self) -> str:
         """返回站点记录的累计抽奖次数。"""
         total = self.get_data("site_log_total")
@@ -1117,41 +1094,30 @@ class CbgLuckyWheel(_PluginBase):
         """构造详情页顶部的统计卡片。
 
         只统计插件自身产生的记录，站点同步记录不含奖品 ID，不计入收益。
+        收益口径与通知一致：奖品面额加站点说明的折算金额，再减去抽奖消耗。
         """
         total = 0
         win = 0
         magic_gain = 0
         spent = 0
-        delta = 0
-        has_delta = False
         for record in records:
             prize_ids = record.get("prize_ids") or []
             total += len(prize_ids)
             spent += len(prize_ids) * COST_MAGIC_POINT
+            converted = is_vip_converted(record.get("extra_message"))
             for prize_id in prize_ids:
                 prize = get_prize(prize_id)
                 if prize.win:
                     win += 1
                 if prize.kind == "magic":
                     magic_gain += prize.magic
-            after = record.get("magic_after")
-            if after is not None:
-                delta += int(after)
-                has_delta = True
-        if has_delta and len(records) >= 2:
-            first = records[0].get("magic_after")
-            last = records[-1].get("magic_after")
-            if first is not None and last is not None:
-                net = int(round(float(last) - float(first)))
-            else:
-                net = magic_gain - spent
-        else:
-            net = magic_gain - spent
+                elif converted and prize.converted_magic:
+                    magic_gain += prize.converted_magic
         return [
             CbgLuckyWheel.__info_col("🎯 抽奖次数", total),
             CbgLuckyWheel.__info_col("🏆 中奖次数", win),
             CbgLuckyWheel.__info_col("💎 获得魔力", f"{magic_gain:,}"),
-            CbgLuckyWheel.__info_col("📉 净收益", f"{net:,}"),
+            CbgLuckyWheel.__info_col("📉 净收益", f"{magic_gain - spent:,}"),
         ]
 
     @staticmethod

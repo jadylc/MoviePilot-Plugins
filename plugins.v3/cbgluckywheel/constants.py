@@ -52,6 +52,8 @@ class Prize(NamedTuple):
     count: int = 0
     # 是否为有效中奖
     win: bool = True
+    # 等级达标时该奖品被折算成的魔力值，未折算为 0
+    converted_magic: int = 0
 
 
 # 转盘奖品映射，取自站点 luckywheel.php 页面下发的 INITIAL_PRIZES
@@ -60,7 +62,8 @@ PRIZES: Dict[int, Prize] = {
     2: Prize(2, "上传量1G", "upload", count=1),
     3: Prize(3, "补签卡1张", "item", count=1),
     4: Prize(4, "彩虹ID(7天)", "item"),
-    5: Prize(5, "VIP(7天)", "vip"),
+    # 等级达标时 VIP 会被折算为 5 万魔力，站点通过 extra_message 告知
+    5: Prize(5, "VIP(7天)", "vip", converted_magic=50000),
     6: Prize(6, "邀请码(7天)", "item"),
     7: Prize(7, "谢谢参与", "none", win=False),
     8: Prize(8, "魔力值2000", "magic", magic=2000),
@@ -121,6 +124,20 @@ def prize_id_from_log_name(name: object) -> Optional[int]:
         if text.startswith(known):
             return prize_id
     return None
+
+
+def is_vip_converted(extra_message: object) -> bool:
+    """判断本次抽奖中 VIP 是否被折算成魔力值。
+
+    站点在等级达标时会把 VIP 折算为 5 万魔力，并通过 ``extra_message`` 说明。
+
+    :param extra_message: 抽奖接口返回的附加说明
+    :return: 出现折算说明时返回 True
+    """
+    if not isinstance(extra_message, str) or not extra_message.strip():
+        return False
+    text = extra_message.replace(",", "").replace(" ", "")
+    return "折算" in text
 
 
 def format_prize(prize: Prize) -> str:

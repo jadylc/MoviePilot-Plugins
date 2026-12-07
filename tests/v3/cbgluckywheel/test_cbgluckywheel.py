@@ -936,65 +936,154 @@ def test_history_rows_show_site_synced_records():
 
 
 def test_session_net_magic_uses_balance_delta():
-    """净收益优先采用站点余额差值，覆盖 VIP 折算等站点规则。"""
+    """余额差值用于交叉校验，净收益按收益构成计算。"""
     stats = load_stats()
 
     session = stats.SpinSession()
-    session.set_baseline(12742524.4)
     session.add([1, 7, 8], 3, magic_after=12592524.4)
 
-    assert session.has_delta is True
-    assert session.net_magic_is_exact is True
-    # 余额差值 12742524.4 - 12592524.4 = 150000
-    assert session.net_magic == -150000
-    # 面额推算为 魔力值1000 + 魔力值2000 = 3000，与权威口径不同
+    # 单批抽奖没有余额差值可对比
+    assert session.balance_delta_total is None
+    assert session.estimate_matches_balance() is None
+    # 面额推算为 魔力值1000 + 魔力值2000 = 3000
     assert session.magic_gain - session.magic_spent == 3000 - 6000
 
 
-def test_session_without_baseline_falls_back_to_prize_estimate():
-    """缺少余额基线时净收益退回按奖品面额推算。"""
+def test_session_net_magic_from_second_batch_keeps_first_batch():
+    """第二批的净收益不会丢失首批收益。"""
     stats = load_stats()
 
     session = stats.SpinSession()
-    session.add([1, 8], 2, magic_after=12592524.4)
+    session.add([1, 7, 8], 3, magic_after=12592524.4)
+    session.add([1, 7, 8], 3, magic_after=12593024.4)
 
-    assert session.has_delta is False
-    assert session.net_magic_is_exact is False
-    assert session.net_magic == 3000 - 4000
+    # 两批合计 6 抽，面额 6000，消耗 12000
+    assert session.draw_count == 6
+    assert session.magic_gain == 6000
+    assert session.magic_spent == 12000
+    assert session.net_magic == 6000 - 12000
+    # 余额差值用于交叉校验，不参与净收益计算
+    assert session.balance_delta_total == 500
 
 
-def test_hour_bucket_tracks_balance_delta():
-    """小时归档按余额差值累计真实收益。"""
+def test_session_estimate_includes_vip_conversion():
+    """估算口径同样计入 VIP 折算的魔力值。"""
+    stats = load_stats()
+    constants = load_constants()
+
+    session = stats.SpinSession()
+    # 2 个 VIP 被折算为 5 万魔力，加上 1 个魔力值1000
+    session.add(
+        [5, 5, 1, 7],
+        4,
+        magic_after=12592524.4,
+        extra_message="等级已达标，VIP奖励已自动折算为5万魔力",
+    )
+
+    assert constants.is_vip_converted("等级已达标，VIP奖励已自动折算为5万魔力") is True
+    # 折算收益 2 x 50000 + 面额 1000
+    assert session.magic_gain == 101000
+    assert session.net_magic == 101000 - 8000
+
+
+def test_session_estimate_without_conversion_excludes_vip():
+    """站点未说明折算时，估算口径不计 VIP 折算。"""
+    stats = load_stats()
+
+    session = stats.SpinSession()
+    session.add([5, 5, 1, 7], 4, magic_after=12592524.4, extra_message="")
+
+    assert session.magic_gain == 1000
+    assert session.net_magic == 1000 - 8000
+
+
+def test_session_estimate_matches_balance_delta():
+    """估算口径与站点余额差值一致时可通过交叉校验。"""
+    stats = load_stats()
+
+    session = stats.SpinSession()
+    # 一批抽中 2 个 VIP（折算 10 万）与 1 个魔力值1000，消耗 4 抽
+    session.add(
+        [5, 5, 1, 7],
+        4,
+        magic_after=101000.0,
+        extra_message="等级已达标，VIP奖励已自动折算为5万魔力",
+    )
+    session.add(
+        [7, 7, 7, 7],
+        4,
+        magic_after=93000.0,
+        extra_message="等级已达标，VIP奖励已自动折算为5万魔力",
+    )
+
+    # 估算：101000 - 16000（两批各 4 抽） = 85000
+    assert session.net_magic == 85000
+    # 余额差值：93000 - 101000 = -8000（第二批抽到 4 个谢谢参与，只消耗不赚）
+    assert session.balance_delta_total == -8000
+    assert session.estimate_matches_balance() is False
+
+
+def test_real_world_batch_matches_expected_net_gain():
+    """真实站点样本：100 连抽含 8 个 VIP 折算，净收益为 +250,000。"""
+    stats = load_stats()
+
+    # 用户提供的真实 prize_ids（100 个）
+    prize_ids = [
+        6, 7, 1, 6, 8, 2, 1, 2, 5, 7, 8, 8, 3, 1, 4, 8, 6, 5, 2, 8,
+        8, 2, 1, 4, 4, 7, 1, 2, 1, 8, 7, 8, 8, 5, 2, 4, 3, 7, 3, 8,
+        1, 3, 5, 8, 1, 10, 7, 1, 2, 3, 10, 4, 8, 7, 10, 2, 1, 2, 2, 3,
+        1, 2, 1, 7, 1, 3, 1, 3, 6, 10, 1, 1, 2, 1, 5, 2, 3, 5, 10, 4,
+        5, 10, 7, 2, 8, 2, 1, 6, 6, 3, 5, 4, 7, 3, 8, 3, 8, 6, 2, 8,
+    ]
+    assert len(prize_ids) == 100
+
+    session = stats.SpinSession()
+    session.add(
+        prize_ids,
+        100,
+        time_str="2026-12-07 15:54:23",
+        magic_after=12592524.4,
+        extra_message="等级已达标，VIP奖励已自动折算为5万魔力",
+    )
+
+    assert session.draw_count == 100
+    assert session.win_count == 90
+    # 面额 50000 + VIP 折算 8 x 50000 = 450000
+    assert session.magic_gain == 450000
+    assert session.magic_spent == 200000
+    # 真实净收益 = -200000 + 50000 + 400000 = +250000
+    assert session.net_magic == 250000
+
+
+def test_hour_bucket_accumulates_across_batches():
+    """小时归档把同一小时内多批抽奖的收益累加。"""
     stats = load_stats()
 
     bucket = stats.HourBucket("2026-12-07 15")
     bucket.add([1, 7, 8])
     bucket.add_spent(3 * 2000)
-    bucket.add_delta(-150000)
+    bucket.add([5, 5], converted=True)
+    bucket.add_spent(2 * 2000)
 
     summary = stats.summarize_bucket(bucket)
-    assert summary["exact"] is True
-    assert summary["net_magic"] == -150000
-    assert summary["magic_spent"] == 6000
+    assert summary["draw_count"] == 5
+    assert summary["magic_spent"] == 10000
+    # 面额 1000 + 2000 + VIP 折算 2 x 50000 = 103000
+    assert summary["magic_gain"] == 103000
+    assert summary["net_magic"] == 103000 - 10000
 
 
-def test_vip_conversion_is_covered_by_balance_delta():
-    """VIP 折算的额外魔力由余额差值自动涵盖，无需单独推算。"""
+def test_hour_bucket_estimate_includes_vip_conversion():
+    """小时归档的估算收益同样计入 VIP 折算。"""
     stats = load_stats()
-    constants = load_constants()
 
-    # 站点记录中 VIP 折算后的名称仍能还原为同一个奖品 ID
-    assert constants.prize_id_from_log_name("VIP (已折算为 50,000 魔力)") == 5
-    assert constants.prize_id_from_log_name("VIP(7天)") == 5
+    bucket = stats.HourBucket("2026-12-07 15")
+    bucket.add([5, 5, 1], converted=True)
+    bucket.add_spent(3 * 2000)
 
-    session = stats.SpinSession()
-    session.set_baseline(100000.0)
-    # 抽到 2 个 VIP（站点各折算 5 万魔力）与若干普通奖品
-    session.add([5, 5, 1, 7], 4, magic_after=200500.0)
-
-    # 余额差值已包含 VIP 折算的 10 万魔力
-    assert session.net_magic == 100500
-    assert session.magic_gain == 1000
+    summary = stats.summarize_bucket(bucket)
+    assert summary["magic_gain"] == 101000
+    assert summary["net_magic"] == 101000 - 6000
 
 
 def test_log_name_mapping_covers_all_site_names():
