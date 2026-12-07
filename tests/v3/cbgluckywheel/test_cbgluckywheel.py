@@ -948,18 +948,14 @@ def test_history_section_is_collapsible():
 def test_earning_breakdown_splits_magic_sources():
     """收益构成拆出奖品面额、折算与消耗三项。"""
     module = load_plugin()
+    stats = load_stats()
     reset_stubs()
 
-    records = [
-        {
-            "time": "2026-12-07 10:00:00",
-            "prize_ids": [1, 8, 5],
-            "magic_gain": 51000,
-            "extra_message": "等级已达标，VIP奖励已自动折算为5万魔力",
-        },
-    ]
+    bucket = stats.HourBucket("2026-12-07 10")
+    bucket.add([1, 8, 5], converted=True)
+    bucket.add_spent(3 * 2000)
 
-    cols = module.CbgLuckyWheel._CbgLuckyWheel__build_earning_breakdown(records)
+    cols = module.CbgLuckyWheel._CbgLuckyWheel__build_earning_breakdown([bucket])
     labels = [col["content"][0]["text"] for col in cols]
     values = [col["content"][1]["text"] for col in cols]
     assert "💎 奖品面额" in labels
@@ -970,6 +966,65 @@ def test_earning_breakdown_splits_magic_sources():
     assert "+50,000" in values
     assert "-6,000" in values
     assert "47,000" in values
+
+
+def test_statistics_use_full_hour_buckets_not_truncated_history():
+    """抽奖统计来自全量小时归档，不受抽奖明细条数上限影响。"""
+    module = load_plugin()
+    stats = load_stats()
+    reset_stubs()
+
+    plugin = module.CbgLuckyWheel()
+    plugin.init_plugin({"enabled": True, "cookie": "c_secure_pass=abc"})
+
+    # 明细只留一条（模拟被上限裁剪），但小时归档记录了两批完整数据
+    plugin.save_data(
+        "history",
+        [{"time": "2026-12-07 11:00:00", "prize_ids": [1], "magic_gain": 1000}],
+    )
+    bucket = stats.HourBucket("2026-12-07 10")
+    bucket.add([1] * 50, converted=False)
+    bucket.add([8] * 50, converted=False)
+    bucket.add_spent(100 * 2000)
+    plugin.save_data("hour_buckets", {"2026-12-07 10": bucket.to_dict()})
+
+    plugin._CbgLuckyWheel__get_site_cookie = lambda: ""
+    plugin._CbgLuckyWheel__get_user_info = lambda: {k: "" for k in [
+        "username", "bonus", "upload", "download", "ratio", "invite", "repair_card"]}
+
+    cols = module.CbgLuckyWheel._CbgLuckyWheel__build_statistics(
+        list(plugin._CbgLuckyWheel__get_buckets().values())
+    )
+    values = {c["content"][0]["text"]: c["content"][1]["text"] for c in cols}
+    # 统计按归档的 100 抽算，而不是明细里的 1 抽
+    assert values["🎯 抽奖次数"] == "100"
+    assert values["🎫 抽奖消耗"] == "200,000"
+    # 面额 50*1000 + 50*2000 = 150,000
+    assert values["💰 收益合计"] == "150,000"
+
+
+def test_history_section_content_is_list():
+    """展开区内容必须是数组，否则前端 v-for 遍历 dict 会渲染为空。"""
+    module = load_plugin()
+    stats = load_stats()
+    reset_stubs()
+
+    section = module.CbgLuckyWheel._CbgLuckyWheel__build_history_section(
+        [{"time": "2026-12-07 10:00:00", "prize_ids": [1, 7], "magic_gain": 1000}]
+    )
+    panel_content = section["content"][0]["content"]
+    text_node = next(
+        node for node in panel_content if node["component"] == "VExpansionPanelText"
+    )
+    assert isinstance(text_node["content"], list), "VExpansionPanelText.content 必须是数组"
+    assert text_node["content"], "展开区内容不能为空"
+    # 空记录时也必须是非空数组
+    empty = module.CbgLuckyWheel._CbgLuckyWheel__build_history_section([])
+    empty_text = next(
+        node for node in empty["content"][0]["content"]
+        if node["component"] == "VExpansionPanelText"
+    )
+    assert isinstance(empty_text["content"], list) and empty_text["content"]
 
 
 def test_session_net_magic_uses_balance_delta():

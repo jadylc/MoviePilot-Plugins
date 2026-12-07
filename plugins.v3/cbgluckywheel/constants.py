@@ -22,8 +22,9 @@ COST_MAGIC_POINT = 2000
 # 站点支持的连抽档位，与 luckywheel.php 页面的按钮保持一致
 SUPPORTED_COUNTS: List[int] = [1, 10, 20, 50, 100]
 
-# 本地抽奖记录保留条数上限
-MAX_HISTORY = 500
+# 本地抽奖明细保留条数上限。
+# 仅用于「抽奖记录」明细展示；统计以按小时归档的全量汇总为准，不受此值影响。
+MAX_HISTORY = 5000
 
 # 单次请求超时时间（秒）
 REQUEST_TIMEOUT = 30
@@ -66,6 +67,9 @@ PRIZES: Dict[int, Prize] = {
 
 # 站点返回奖品 ID 列表时的顺序，与页面转盘顺序一致
 PRIZE_ORDER: List[int] = [1, 2, 3, 4, 5, 6, 9, 7, 8, 10]
+
+# 奖品名称到奖品定义的索引，用于从小时归档里的奖品名称还原奖品归类
+PRIZES_BY_NAME: Dict[str, Prize] = {prize.name: prize for prize in PRIZES.values()}
 
 # 未在映射表中的奖品 ID 使用的占位名称
 UNKNOWN_PRIZE_NAME = "未知奖品"

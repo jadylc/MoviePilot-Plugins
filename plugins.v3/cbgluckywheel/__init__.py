@@ -26,6 +26,7 @@ from .constants import (
     COST_MAGIC_POINT,
     MAX_HISTORY,
     PAGE_HISTORY_SIZE,
+    PRIZES_BY_NAME,
     SITE_DOMAIN,
     SUPPORTED_COUNTS,
     get_prize,
@@ -104,7 +105,7 @@ class CbgLuckyWheel(_PluginBase):
     # 插件图标
     plugin_icon = "statistic.png"
     # 插件版本
-    plugin_version = "1.5.0"
+    plugin_version = "1.6.0"
     # 插件作者
     plugin_author = "Jadylc"
     # 作者主页
@@ -525,8 +526,13 @@ class CbgLuckyWheel(_PluginBase):
         }
 
     def get_page(self) -> List[dict]:
-        """返回插件详情页。"""
+        """返回插件详情页。
+
+        统计数据来自按小时归档的全量汇总，不受抽奖明细条数上限影响；
+        抽奖明细只用于「抽奖记录」分节。
+        """
         records = self.__get_records_raw()
+        buckets = list(self.__get_buckets().values())
         user_info = self.__get_user_info()
         today_bucket, yesterday_bucket = self.__get_recent_buckets()
         return [
@@ -575,7 +581,7 @@ class CbgLuckyWheel(_PluginBase):
                         "content": [
                             {
                                 "component": "VRow",
-                                "content": self.__build_statistics(records),
+                                "content": self.__build_statistics(buckets),
                             },
                             {
                                 "component": "VDivider",
@@ -588,7 +594,7 @@ class CbgLuckyWheel(_PluginBase):
                             },
                             {
                                 "component": "VRow",
-                                "content": self.__build_earning_breakdown(records),
+                                "content": self.__build_earning_breakdown(buckets),
                             },
                         ],
                     },
@@ -1013,11 +1019,11 @@ class CbgLuckyWheel(_PluginBase):
         }
 
     @staticmethod
-    def __build_statistics(records: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    def __build_statistics(buckets: List[HourBucket]) -> List[Dict[str, Any]]:
         """构造详情页顶部的统计卡片。
 
-        只统计插件自身产生的记录，收益口径与通知一致：
-        奖品面额加站点说明的折算金额，再减去抽奖消耗。
+        数据来自按小时归档的全量汇总，不受抽奖明细条数上限影响。
+        收益口径与通知一致：奖品面额加站点说明的折算金额，再减去抽奖消耗。
         """
         total = 0
         win = 0
@@ -1026,22 +1032,17 @@ class CbgLuckyWheel(_PluginBase):
         converted_count = 0
         converted_magic = 0
         prize_kinds: Dict[str, int] = {}
-        for record in records:
-            prize_ids = record.get("prize_ids") or []
-            total += len(prize_ids)
-            spent += len(prize_ids) * COST_MAGIC_POINT
-            converted = is_vip_converted(record.get("extra_message"))
-            for prize_id in prize_ids:
-                prize = get_prize(prize_id)
-                if prize.win:
-                    win += 1
-                if prize.kind == "magic":
-                    magic_gain += prize.magic
-                elif converted and prize.converted_magic:
-                    magic_gain += prize.converted_magic
-                    converted_count += 1
-                    converted_magic += prize.converted_magic
-                prize_kinds[prize.kind] = prize_kinds.get(prize.kind, 0) + 1
+        for bucket in buckets:
+            total += bucket.draw_count
+            win += bucket.win_count
+            magic_gain += bucket.magic_gain
+            spent += bucket.magic_spent
+            for stat in bucket.prizes.values():
+                converted_count += stat.converted_count
+                converted_magic += stat.converted_magic
+                prize = PRIZES_BY_NAME.get(stat.name)
+                kind = prize.kind if prize else "unknown"
+                prize_kinds[kind] = prize_kinds.get(kind, 0) + stat.count
         return [
             CbgLuckyWheel.__info_col("🎯 抽奖次数", f"{total:,}"),
             CbgLuckyWheel.__info_col("🏆 中奖次数", f"{win:,}"),
@@ -1139,25 +1140,20 @@ class CbgLuckyWheel(_PluginBase):
         }
 
     @staticmethod
-    def __build_earning_breakdown(records: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    def __build_earning_breakdown(buckets: List[HourBucket]) -> List[Dict[str, Any]]:
         """构造收益构成明细。
 
         把净收益拆成「奖品面额收益」「折算收益」与「抽奖消耗」三部分，
-        说明收益到底来自哪里。
+        说明收益到底来自哪里。数据来自全量小时归档。
         """
         face_magic = 0
         converted_magic = 0
         spent = 0
-        for record in records:
-            prize_ids = record.get("prize_ids") or []
-            spent += len(prize_ids) * COST_MAGIC_POINT
-            converted = is_vip_converted(record.get("extra_message"))
-            for prize_id in prize_ids:
-                prize = get_prize(prize_id)
-                if prize.kind == "magic":
-                    face_magic += prize.magic
-                elif converted and prize.converted_magic:
-                    converted_magic += prize.converted_magic
+        for bucket in buckets:
+            spent += bucket.magic_spent
+            for stat in bucket.prizes.values():
+                face_magic += stat.magic
+                converted_magic += stat.converted_magic
         return [
             CbgLuckyWheel.__info_col("💎 奖品面额", f"+{face_magic:,}"),
             CbgLuckyWheel.__info_col("💱 折算获得", f"+{converted_magic:,}"),
@@ -1227,7 +1223,7 @@ class CbgLuckyWheel(_PluginBase):
                         },
                         {
                             "component": "VExpansionPanelText",
-                            "content": table if groups else [
+                            "content": [table] if groups else [
                                 {
                                     "component": "div",
                                     "props": {"class": "text-medium-emphasis"},
