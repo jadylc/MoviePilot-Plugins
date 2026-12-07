@@ -1,0 +1,1113 @@
+"""藏宝阁幸运大转盘插件的单元测试。
+
+覆盖奖品映射、统计归档、通知文案、接口错误处理与抽奖主流程。
+"""
+
+import sys
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from conftest import (  # noqa: E402
+    StubHttpResponse,
+    StubRequestUtils,
+    StubSiteOper,
+    reset_stubs,
+)
+
+
+# ----------------------------------------------------------------------
+# 常量与奖品映射
+# ----------------------------------------------------------------------
+
+
+def test_prize_mapping_covers_site_prizes():
+    """站点全部奖品 ID 都能映射到定义。"""
+    constants = load_constants()
+
+    for prize_id in (1, 2, 3, 4, 5, 6, 7, 8, 9, 10):
+        prize = constants.get_prize(prize_id)
+        assert prize.id == prize_id
+        assert prize.name
+        assert prize.name != constants.UNKNOWN_PRIZE_NAME
+
+
+def test_thanks_prize_is_not_a_win():
+    """「谢谢参与」不算中奖。"""
+    constants = load_constants()
+
+    prize = constants.get_prize(7)
+    assert prize.kind == "none"
+    assert prize.win is False
+
+
+def test_unknown_prize_id_is_handled():
+    """未知奖品 ID 返回占位定义而不是抛异常。"""
+    constants = load_constants()
+
+    prize = constants.get_prize(999)
+    assert "999" in prize.name
+    assert prize.win is False
+
+    invalid = constants.get_prize("abc")
+    assert invalid.win is False
+
+
+def test_supported_counts_match_site_buttons():
+    """支持档位与站点页面按钮一致。"""
+    constants = load_constants()
+
+    assert constants.SUPPORTED_COUNTS == [1, 10, 20, 50, 100]
+    assert constants.COST_MAGIC_POINT == 2000
+
+
+# ----------------------------------------------------------------------
+# 统计与归档
+# ----------------------------------------------------------------------
+
+
+def test_session_tracks_draws_wins_and_net_magic():
+    """会话累计抽奖次数、中奖次数与魔力净收益。"""
+    stats = load_stats()
+
+    session = stats.SpinSession()
+    session.add([1, 7, 8], 3)
+    session.add([7, 7], 2)
+
+    assert session.draw_count == 5
+    assert session.win_count == 2
+    assert session.magic_gain == 3000
+    assert session.magic_spent == 5 * 2000
+    assert session.net_magic == 3000 - 5 * 2000
+
+
+def test_session_prize_summary_sorted_by_count():
+    """奖品分布按中奖次数降序返回。"""
+    stats = load_stats()
+
+    session = stats.SpinSession()
+    session.add([7, 7, 1], 3)
+
+    summary = session.prize_summary()
+    assert summary[0]["name"] == "谢谢参与"
+    assert summary[0]["count"] == 2
+    assert summary[1]["count"] == 1
+
+
+def test_hour_bucket_accumulates_prizes():
+    """小时归档累计抽奖次数与奖品分布。"""
+    stats = load_stats()
+
+    bucket = stats.HourBucket("2026-12-07 10")
+    bucket.add([1, 7])
+    bucket.add([8])
+
+    assert bucket.draw_count == 3
+    assert bucket.win_count == 2
+    assert bucket.magic_gain == 3000
+    assert bucket.prizes["魔力值1000"].count == 1
+    assert bucket.prizes["魔力值2000"].count == 1
+
+
+def test_hour_bucket_roundtrips_through_dict():
+    """小时归档可无损转换为字典并还原。"""
+    stats = load_stats()
+
+    bucket = stats.HourBucket("2026-12-07 10")
+    bucket.add([1, 7, 8])
+
+    restored = stats.HourBucket.from_dict(bucket.to_dict())
+    assert restored.hour == bucket.hour
+    assert restored.draw_count == bucket.draw_count
+    assert restored.win_count == bucket.win_count
+    assert restored.magic_gain == bucket.magic_gain
+    assert restored.prizes["魔力值1000"].count == 1
+
+
+def test_hour_key_groups_by_natural_hour():
+    """小时标识按自然小时归类。"""
+    stats = load_stats()
+
+    assert stats.hour_key("2026-12-07 10:05:00") == "2026-12-07 10"
+    assert stats.hour_key("2026-12-07 10:59:59") == "2026-12-07 10"
+    assert stats.hour_key("2026-12-07 11:00:00") == "2026-12-07 11"
+
+
+def test_summarize_bucket_computes_net_magic():
+    """归档汇总计算消耗与净收益。"""
+    stats = load_stats()
+
+    bucket = stats.HourBucket("2026-12-07 10")
+    bucket.add([1, 8])
+
+    summary = stats.summarize_bucket(bucket)
+    assert summary["draw_count"] == 2
+    assert summary["magic_gain"] == 3000
+    assert summary["magic_spent"] == 4000
+    assert summary["net_magic"] == -1000
+
+
+def test_summarize_bucket_handles_missing():
+    """归档缺失时返回零值汇总。"""
+    stats = load_stats()
+
+    summary = stats.summarize_bucket(None)
+    assert summary["draw_count"] == 0
+    assert summary["net_magic"] == 0
+
+
+# ----------------------------------------------------------------------
+# 通知文案
+# ----------------------------------------------------------------------
+
+
+def test_hour_report_contains_key_metrics():
+    """整点报告包含次数、中奖、收益与奖品分布。"""
+    notify = load_notify()
+    stats = load_stats()
+
+    bucket = stats.HourBucket("2026-12-07 10")
+    bucket.add([1, 7])
+
+    text = notify.build_hour_report(bucket)
+    assert "2026-12-07 10" in text
+    assert "抽奖次数：2" in text
+    assert "中奖次数：1" in text
+    assert "净收益：-3,000" in text
+    assert "魔力值1000" in text
+
+
+def test_stop_report_includes_reason_and_stats():
+    """停止报告包含停止原因与累计统计。"""
+    notify = load_notify()
+    stats = load_stats()
+
+    session = stats.SpinSession()
+    session.add([1], 1)
+
+    text = notify.build_stop_report(session, "魔力值不足")
+    assert "魔力值不足" in text
+    assert "抽奖次数：1" in text
+
+
+def test_daily_report_aggregates_all_buckets():
+    """日报汇总当天全部小时的统计。"""
+    notify = load_notify()
+    stats = load_stats()
+
+    first = stats.HourBucket("2026-12-07 10")
+    first.add([1, 7])
+    second = stats.HourBucket("2026-12-07 11")
+    second.add([8])
+
+    text = notify.build_daily_report([first, second])
+    assert "2026-12-07" in text
+    assert "抽奖次数：3" in text
+    assert "中奖次数：2" in text
+    assert "获得魔力：3,000" in text
+
+
+# ----------------------------------------------------------------------
+# 站点接口
+# ----------------------------------------------------------------------
+
+
+def test_spin_returns_prize_ids():
+    """抽奖接口返回奖品 ID 列表、余额与站点说明。"""
+    client_module = load_client()
+    reset_stubs()
+    StubRequestUtils.responses = [
+        StubHttpResponse(
+            200,
+            '{"status":"success","prize_ids":[1,7,8],"new_magic_point":12592524.4,'
+            '"extra_message":"等级已达标，VIP奖励已自动折算为5万魔力"}',
+        )
+    ]
+
+    client = client_module.CbgLuckyWheelClient("c_secure_pass=abc")
+    result = client.spin(3)
+
+    assert result.prize_ids == [1, 7, 8]
+    assert result.new_magic_point == 12592524.4
+    assert "VIP" in result.extra_message
+    assert StubRequestUtils.calls[0]["url"].endswith("api_luckywheel.php")
+    assert '"count": 3' in StubRequestUtils.calls[0]["data"]
+
+
+def test_spin_without_new_magic_point():
+    """站点未返回余额时余额为 None，收益退回按奖品推算。"""
+    client_module = load_client()
+    reset_stubs()
+    StubRequestUtils.responses = [
+        StubHttpResponse(200, '{"status":"success","prize_ids":[1,7]}')
+    ]
+
+    client = client_module.CbgLuckyWheelClient("c_secure_pass=abc")
+    result = client.spin(2)
+
+    assert result.prize_ids == [1, 7]
+    assert result.new_magic_point is None
+    assert result.extra_message == ""
+
+
+def test_spin_raises_on_session_expired():
+    """会话过期时抛出 session 归类的错误。"""
+    client_module = load_client()
+    reset_stubs()
+    StubRequestUtils.responses = [
+        StubHttpResponse(200, '{"status":"error","message":"未登录或会话已过期。"}')
+    ]
+
+    client = client_module.CbgLuckyWheelClient("c_secure_pass=abc")
+    with pytest.raises(client_module.SpinError) as excinfo:
+        client.spin(1)
+
+    assert excinfo.value.reason == "session"
+
+
+def test_spin_raises_on_insufficient_magic():
+    """魔力不足时抛出 insufficient 归类的错误。"""
+    client_module = load_client()
+    reset_stubs()
+    StubRequestUtils.responses = [
+        StubHttpResponse(200, '{"status":"error","message":"魔力值不足"}')
+    ]
+
+    client = client_module.CbgLuckyWheelClient("c_secure_pass=abc")
+    with pytest.raises(client_module.SpinError) as excinfo:
+        client.spin(100)
+
+    assert excinfo.value.reason == "insufficient"
+
+
+def test_spin_raises_on_empty_prize_list():
+    """接口未返回奖品信息时抛出错误。"""
+    client_module = load_client()
+    reset_stubs()
+    StubRequestUtils.responses = [
+        StubHttpResponse(200, '{"status":"success","prize_ids":[]}')
+    ]
+
+    client = client_module.CbgLuckyWheelClient("c_secure_pass=abc")
+    with pytest.raises(client_module.SpinError):
+        client.spin(1)
+
+
+def test_fetch_logs_returns_records():
+    """抽奖记录接口返回日志与总数。"""
+    client_module = load_client()
+    reset_stubs()
+    StubRequestUtils.responses = [
+        StubHttpResponse(
+            200,
+            '{"status":"success","total":42,"page":1,"logs":[{"name":"魔力值1000","time":"2026-12-07 10:00:00"}]}',
+        )
+    ]
+
+    client = client_module.CbgLuckyWheelClient("c_secure_pass=abc")
+    result = client.fetch_logs(page=1)
+
+    assert result["total"] == 42
+    assert result["page"] == 1
+    assert len(result["logs"]) == 1
+
+
+def test_fetch_user_info_parses_index_page():
+    """首页解析能取出用户名与魔力值等账户信息。"""
+    client_module = load_client()
+    reset_stubs()
+    html = (
+        '<a href="https://cangbao.ge/userdetails.php?id=11837" class="x"><b>lc121a</b></a>'
+        "<font class='color_bonus'>魔力值 </font>[<a href=\"mybonus.php\">使用</a>]: 6,870,078.9"
+        "<font class='color_uploaded'>上传量:</font> 25.172 TB"
+        "<font class='color_downloaded'>下载量:</font> 1.074 TB"
+        "<font class='color_ratio'>分享率:</font> 22.994"
+        "<font class='color_invite'>邀请 </font>[<a href=\"invite.php?id=1\">发送</a>]: 2(446)"
+        "[签到已得200, 补签卡: 429]"
+    )
+    StubRequestUtils.responses = [StubHttpResponse(200, html)]
+
+    client = client_module.CbgLuckyWheelClient("c_secure_pass=abc")
+    info = client.fetch_user_info()
+
+    assert info["username"] == "lc121a"
+    assert info["bonus"] == "6,870,078.9"
+    assert info["upload"] == "25.172 TB"
+    assert info["ratio"] == "22.994"
+    assert info["invite"] == "2(446)"
+    assert info["repair_card"] == "429"
+
+
+# ----------------------------------------------------------------------
+# 插件主流程
+# ----------------------------------------------------------------------
+
+
+def build_plugin(config=None):
+    """构造已初始化配置的插件实例。"""
+    module = load_plugin()
+    reset_stubs()
+    plugin = module.CbgLuckyWheel()
+    plugin.init_plugin(config or {})
+    return plugin
+
+
+def test_normalize_count_snaps_to_supported_tier():
+    """配置的抽奖次数会归一化到站点支持的档位。"""
+    module = load_plugin()
+    plugin = module.CbgLuckyWheel()
+
+    normalize = plugin._CbgLuckyWheel__normalize_count
+    assert normalize(10) == 10
+    assert normalize(100) == 100
+    assert normalize(7) == 10
+    assert normalize(150) == 100
+    assert normalize("abc") == 100
+
+
+def test_init_plugin_reads_config():
+    """初始化时读取全部配置项。"""
+    module = load_plugin()
+    reset_stubs()
+    plugin = module.CbgLuckyWheel()
+    plugin.init_plugin(
+        {
+            "enabled": True,
+            "cron": "0 9 * * *",
+            "spin_count": 50,
+            "rounds": 3,
+            "loop_forever": True,
+            "min_interval": 1,
+            "max_interval": 4,
+            "notify_realtime": False,
+            "notify_daily": False,
+            "daily_time": "22:00",
+        }
+    )
+
+    assert plugin.get_state() is True
+    assert plugin._cron == "0 9 * * *"
+    assert plugin._spin_count == 50
+    assert plugin._rounds == 3
+    assert plugin._loop_forever is True
+    assert plugin._min_interval == 1
+    assert plugin._max_interval == 4
+    assert plugin._notify_realtime is False
+    assert plugin._daily_time == "22:00"
+
+
+def test_get_form_exposes_expected_fields():
+    """配置表单包含关键配置项。"""
+    module = load_plugin()
+    reset_stubs()
+    plugin = module.CbgLuckyWheel()
+    plugin.init_plugin({})
+    form, defaults = plugin.get_form()
+
+    models = collect_models(form)
+    for expected in (
+        "enabled",
+        "notify",
+        "onlyonce",
+        "cron",
+        "spin_count",
+        "rounds",
+        "loop_forever",
+        "stop_on_insufficient",
+        "min_interval",
+        "max_interval",
+        "notify_realtime",
+        "notify_daily",
+        "daily_time",
+        "cookie",
+    ):
+        assert expected in models, f"缺少配置项 {expected}"
+
+    assert defaults["spin_count"] == 100
+    assert defaults["rounds"] == 10
+
+
+def test_get_service_registers_cron_when_enabled():
+    """启用且配置 cron 时注册定时服务。"""
+    module = load_plugin()
+    reset_stubs()
+    plugin = module.CbgLuckyWheel()
+    plugin.init_plugin({"enabled": True, "cron": "0 8 * * *"})
+
+    services = plugin.get_service()
+    assert len(services) == 1
+    assert services[0]["id"].endswith(".Spin")
+
+
+def test_get_service_returns_empty_when_disabled():
+    """未启用时不注册定时服务。"""
+    module = load_plugin()
+    reset_stubs()
+    plugin = module.CbgLuckyWheel()
+    plugin.init_plugin({"enabled": False, "cron": "0 8 * * *"})
+
+    assert plugin.get_service() == []
+
+
+def test_get_service_ignores_invalid_cron():
+    """非法 cron 表达式不会让插件加载失败。"""
+    module = load_plugin()
+    reset_stubs()
+    plugin = module.CbgLuckyWheel()
+    plugin.init_plugin({"enabled": True, "cron": "不是 cron"})
+
+    assert plugin.get_service() == []
+
+
+def test_run_spin_executes_configured_rounds():
+    """按配置轮数执行抽奖并累计结果。"""
+    module = load_plugin()
+    reset_stubs()
+    StubSiteOper.sites = {}
+
+    client_stub = load_client_stub()
+    plugin = module.CbgLuckyWheel()
+    plugin.init_plugin(
+        {
+            "enabled": True,
+            "cookie": "c_secure_pass=abc",
+            "spin_count": 10,
+            "rounds": 2,
+            "min_interval": 0,
+            "max_interval": 0,
+        }
+    )
+    plugin._CbgLuckyWheel__get_site_cookie = lambda: ""
+
+    original = module.CbgLuckyWheelClient
+    module.CbgLuckyWheelClient = client_stub
+    try:
+        plugin.run_spin()
+    finally:
+        module.CbgLuckyWheelClient = original
+
+    assert client_stub.calls == [10, 10]
+    records = plugin.get_data("history")
+    assert len(records) == 2
+
+
+def test_run_spin_stops_on_insufficient_magic():
+    """魔力不足时中止循环并推送停止通知。"""
+    module = load_plugin()
+    reset_stubs()
+
+    class InsufficientClient:
+        """模拟魔力不足的客户端。"""
+
+        calls = []
+
+        def __init__(self, cookie):
+            """记录构造入参。"""
+            self.cookie = cookie
+
+        def spin(self, count):
+            """返回魔力不足错误。"""
+            type(self).calls.append(count)
+            client_module = load_client()
+            raise client_module.SpinError("魔力值不足", "insufficient")
+
+        def fetch_logs(self, page=1):
+            """返回空的站点记录。"""
+            return {"logs": [], "total": 0, "page": page}
+
+        def close(self):
+            """关闭客户端。"""
+
+    plugin = module.CbgLuckyWheel()
+    plugin.init_plugin(
+        {
+            "enabled": True,
+            "cookie": "c_secure_pass=abc",
+            "spin_count": 100,
+            "rounds": 5,
+            "stop_on_insufficient": True,
+            "notify": True,
+        }
+    )
+    plugin._CbgLuckyWheel__get_site_cookie = lambda: ""
+
+    original = module.CbgLuckyWheelClient
+    module.CbgLuckyWheelClient = InsufficientClient
+    try:
+        plugin.run_spin()
+    finally:
+        module.CbgLuckyWheelClient = original
+
+    assert InsufficientClient.calls == [100]
+    assert plugin.messages
+    assert "魔力值不足" in plugin.messages[-1]["text"]
+
+
+def test_run_spin_stops_when_disabled_midway():
+    """插件停用时中止正在运行的循环。"""
+    module = load_plugin()
+    reset_stubs()
+
+    class StoppingClient:
+        """在中途触发插件停用的客户端。"""
+
+        calls = []
+
+        def __init__(self, cookie):
+            """记录构造入参。"""
+            self.cookie = cookie
+
+        def spin(self, count):
+            """第二次抽奖时停用插件。"""
+            client_module = load_client()
+            type(self).calls.append(count)
+            if len(type(self).calls) >= 2:
+                plugin.stop_service()
+            return client_module.SpinResult(
+                prize_ids=[1, 7], new_magic_point=None, extra_message=""
+            )
+
+        def fetch_logs(self, page=1):
+            """返回空的站点记录。"""
+            return {"logs": [], "total": 0, "page": page}
+
+        def close(self):
+            """关闭客户端。"""
+
+    plugin = module.CbgLuckyWheel()
+    plugin.init_plugin(
+        {
+            "enabled": True,
+            "cookie": "c_secure_pass=abc",
+            "spin_count": 10,
+            "rounds": 20,
+            "loop_forever": True,
+            "min_interval": 0,
+            "max_interval": 0,
+            "notify": True,
+        }
+    )
+    plugin._CbgLuckyWheel__get_site_cookie = lambda: ""
+
+    original = module.CbgLuckyWheelClient
+    module.CbgLuckyWheelClient = StoppingClient
+    try:
+        plugin.run_spin()
+    finally:
+        module.CbgLuckyWheelClient = original
+
+    assert len(StoppingClient.calls) < 20
+    assert plugin.messages
+    assert "停止" in plugin.messages[-1]["text"]
+
+
+def test_run_spin_without_cookie_notifies_failure():
+    """缺少 Cookie 时不发起请求并推送失败通知。"""
+    module = load_plugin()
+    reset_stubs()
+
+    plugin = module.CbgLuckyWheel()
+    plugin.init_plugin({"enabled": True, "cookie": "", "notify": True})
+    plugin._CbgLuckyWheel__get_site_cookie = lambda: ""
+
+    plugin.run_spin()
+
+    assert plugin.messages
+    assert "Cookie" in plugin.messages[-1]["text"]
+
+
+def test_hour_report_pushed_for_completed_hour():
+    """跨自然小时后推送已结束小时的时报。"""
+    module = load_plugin()
+    reset_stubs()
+    stats = load_stats()
+
+    plugin = module.CbgLuckyWheel()
+    plugin.init_plugin({"enabled": True, "cookie": "c_secure_pass=abc", "notify": True})
+
+    bucket = stats.HourBucket("2026-12-07 10")
+    bucket.add([1, 7])
+    plugin.save_data("hour_buckets", {"2026-12-07 10": bucket.to_dict()})
+
+    plugin._CbgLuckyWheel__flush_hour_reports()
+
+    assert plugin.messages
+    assert "整点时报" in plugin.messages[-1]["title"]
+    assert "2026-12-07 10" in plugin.messages[-1]["text"]
+
+
+def test_hour_report_not_pushed_twice():
+    """同一小时归档不会重复推送。"""
+    module = load_plugin()
+    reset_stubs()
+    stats = load_stats()
+
+    plugin = module.CbgLuckyWheel()
+    plugin.init_plugin({"enabled": True, "cookie": "c_secure_pass=abc", "notify": True})
+
+    bucket = stats.HourBucket("2026-12-07 10")
+    bucket.add([1])
+    plugin.save_data("hour_buckets", {"2026-12-07 10": bucket.to_dict()})
+
+    plugin._CbgLuckyWheel__flush_hour_reports()
+    count_after_first = len(plugin.messages)
+    plugin._CbgLuckyWheel__flush_hour_reports()
+
+    assert len(plugin.messages) == count_after_first
+
+
+def test_hour_report_suppressed_when_disabled():
+    """关闭整点时报后不再推送小时报告。"""
+    module = load_plugin()
+    reset_stubs()
+    stats = load_stats()
+
+    plugin = module.CbgLuckyWheel()
+    plugin.init_plugin(
+        {
+            "enabled": True,
+            "cookie": "c_secure_pass=abc",
+            "notify": True,
+            "notify_realtime": False,
+        }
+    )
+
+    bucket = stats.HourBucket("2026-12-07 10")
+    bucket.add([1])
+    plugin.save_data("hour_buckets", {"2026-12-07 10": bucket.to_dict()})
+
+    plugin._CbgLuckyWheel__flush_hour_reports()
+
+    assert plugin.messages == []
+
+
+def test_daily_report_pushed_after_configured_time():
+    """到达配置时刻后推送当天日报。"""
+    module = load_plugin()
+    reset_stubs()
+    stats = load_stats()
+
+    plugin = module.CbgLuckyWheel()
+    plugin.init_plugin(
+        {
+            "enabled": True,
+            "cookie": "c_secure_pass=abc",
+            "notify": True,
+            "notify_daily": True,
+            "daily_time": "00:00",
+        }
+    )
+
+    today = stats.hour_key()
+    bucket = stats.HourBucket(today)
+    bucket.add([1, 8])
+    plugin.save_data("hour_buckets", {today: bucket.to_dict()})
+
+    plugin._CbgLuckyWheel__flush_daily_report()
+
+    assert plugin.messages
+    assert "日报" in plugin.messages[-1]["title"]
+
+
+def test_daily_report_not_pushed_before_configured_time():
+    """未到配置时刻不推送日报。"""
+    module = load_plugin()
+    reset_stubs()
+
+    plugin = module.CbgLuckyWheel()
+    plugin.init_plugin(
+        {
+            "enabled": True,
+            "cookie": "c_secure_pass=abc",
+            "notify": True,
+            "notify_daily": True,
+            "daily_time": "23:59",
+        }
+    )
+
+    plugin._CbgLuckyWheel__flush_daily_report()
+
+    assert plugin.messages == []
+
+
+def test_daily_report_invalid_time_is_ignored():
+    """非法日报时刻不会导致插件异常。"""
+    module = load_plugin()
+    reset_stubs()
+
+    plugin = module.CbgLuckyWheel()
+    plugin.init_plugin(
+        {
+            "enabled": True,
+            "cookie": "c_secure_pass=abc",
+            "notify": True,
+            "notify_daily": True,
+            "daily_time": "不是时间",
+        }
+    )
+
+    plugin._CbgLuckyWheel__flush_daily_report()
+
+    assert plugin.messages == []
+
+
+def test_get_page_renders_without_error():
+    """详情页可正常渲染。"""
+    module = load_plugin()
+    reset_stubs()
+
+    plugin = module.CbgLuckyWheel()
+    plugin.init_plugin({"enabled": True, "cookie": "c_secure_pass=abc"})
+    plugin._CbgLuckyWheel__get_site_cookie = lambda: ""
+    plugin._CbgLuckyWheel__get_user_info = lambda: {
+        "username": "tester",
+        "bonus": "1,000",
+        "upload": "1 TB",
+        "download": "2 GB",
+        "ratio": "3.5",
+        "invite": "1(10)",
+        "repair_card": "5",
+    }
+
+    page = plugin.get_page()
+    assert isinstance(page, list)
+    assert page
+
+
+def test_api_history_returns_envelope():
+    """历史接口返回统一响应结构。"""
+    module = load_plugin()
+    reset_stubs()
+
+    plugin = module.CbgLuckyWheel()
+    plugin.init_plugin({"enabled": True, "cookie": "c_secure_pass=abc"})
+
+    response = plugin.api_history()
+    assert response.success is True
+    assert response.data is not None
+    assert response.data.total == 0
+
+
+def test_api_summary_returns_envelope():
+    """汇总接口返回统一响应结构。"""
+    module = load_plugin()
+    reset_stubs()
+
+    plugin = module.CbgLuckyWheel()
+    plugin.init_plugin({"enabled": True, "cookie": "c_secure_pass=abc"})
+
+    response = plugin.api_summary()
+    assert response.success is True
+    assert response.data is not None
+    assert response.data.buckets == []
+
+
+def test_cookie_falls_back_to_site_managed_value():
+    """配置未填写 Cookie 时回退到站点管理中的 Cookie。"""
+    module = load_plugin()
+    reset_stubs()
+
+    site = type("Site", (), {"cookie": "c_secure_pass=fromsite"})()
+    StubSiteOper.sites = {"cangbao.ge": site}
+
+    plugin = module.CbgLuckyWheel()
+    plugin.init_plugin({})
+
+    assert plugin._CbgLuckyWheel__get_site_cookie() == "c_secure_pass=fromsite"
+
+
+def test_site_log_sync_merges_new_records():
+    """站点记录按时间戳与奖品名称组合去重后并入本地历史。"""
+    module = load_plugin()
+    reset_stubs()
+
+    plugin = module.CbgLuckyWheel()
+    plugin.init_plugin({"enabled": True, "cookie": "c_secure_pass=abc"})
+    plugin.save_data(
+        "history",
+        [
+            {
+                "time": "2026-12-07 15:54:23",
+                "prize_ids": [],
+                "magic_gain": 0,
+                "site_name": "魔力值1000",
+            }
+        ],
+    )
+
+    class LogClient:
+        """返回固定站点记录的客户端。"""
+
+        def fetch_logs(self, page=1):
+            """返回站点记录。"""
+            return {
+                "logs": [
+                    {"time": "2026-12-07 15:54:23", "name": "魔力值1000"},
+                    {"time": "2026-12-07 15:54:23", "name": "谢谢参与"},
+                    {"time": "2026-12-07 15:54:23", "name": "魔力值2000"},
+                ],
+                "total": 3,
+                "page": 1,
+            }
+
+    added = plugin._CbgLuckyWheel__sync_site_logs(LogClient())
+
+    # 同一时间戳下不同奖品属于不同记录，只有完全相同的一条被去重
+    assert added == 2
+    records = plugin.get_data("history")
+    assert len(records) == 3
+    assert plugin.get_data("site_log_total") == 3
+
+
+def test_site_log_sync_keeps_same_timestamp_different_prizes():
+    """同一时间戳下的不同奖品记录不会互相覆盖。"""
+    module = load_plugin()
+    reset_stubs()
+
+    plugin = module.CbgLuckyWheel()
+    plugin.init_plugin({"enabled": True, "cookie": "c_secure_pass=abc"})
+
+    class LogClient:
+        """返回同一时间戳下多条不同奖品记录的客户端。"""
+
+        def fetch_logs(self, page=1):
+            """返回同一批次的站点记录。"""
+            return {
+                "logs": [
+                    {"time": "2026-12-07 15:54:23", "name": "魔力值1000"},
+                    {"time": "2026-12-07 15:54:23", "name": "魔力值1000"},
+                    {"time": "2026-12-07 15:54:23", "name": "上传量1G"},
+                ],
+                "total": 3,
+                "page": 1,
+            }
+
+    added = plugin._CbgLuckyWheel__sync_site_logs(LogClient())
+
+    assert added == 2
+    names = [item.get("site_name") for item in plugin.get_data("history")]
+    assert names.count("魔力值1000") == 1
+    assert names.count("上传量1G") == 1
+
+
+def test_site_log_sync_handles_failure():
+    """站点记录同步失败时不抛出异常。"""
+    module = load_plugin()
+    reset_stubs()
+    client_module = load_client()
+
+    plugin = module.CbgLuckyWheel()
+    plugin.init_plugin({"enabled": True, "cookie": "c_secure_pass=abc"})
+
+    class FailingClient:
+        """始终返回错误的客户端。"""
+
+        def fetch_logs(self, page=1):
+            """返回会话过期错误。"""
+            raise client_module.SpinError("未登录或会话已过期。", "session")
+
+    assert plugin._CbgLuckyWheel__sync_site_logs(FailingClient()) == 0
+
+
+def test_history_rows_show_site_synced_records():
+    """历史表格同时展示插件记录与站点记录。"""
+    module = load_plugin()
+    reset_stubs()
+
+    plugin = module.CbgLuckyWheel()
+    plugin.init_plugin({"enabled": True, "cookie": "c_secure_pass=abc"})
+
+    rows = module.CbgLuckyWheel._CbgLuckyWheel__build_history_rows(
+        [
+            {"time": "2026-12-07 10:00:00", "prize_ids": [1, 7], "magic_gain": 1000},
+            {"time": "2026-12-07 11:00:00", "prize_ids": [], "site_name": "谢谢参与"},
+        ]
+    )
+
+    assert len(rows) == 2
+    first = rows[0]["content"]
+    assert first[1]["text"] == "2 抽"
+    assert first[3]["text"] == "魔力值1000"
+    second = rows[1]["content"]
+    assert second[1]["text"] == "站点"
+    assert second[3]["text"] == "谢谢参与"
+
+
+def test_session_net_magic_uses_balance_delta():
+    """净收益优先采用站点余额差值，覆盖 VIP 折算等站点规则。"""
+    stats = load_stats()
+
+    session = stats.SpinSession()
+    session.set_baseline(12742524.4)
+    session.add([1, 7, 8], 3, magic_after=12592524.4)
+
+    assert session.has_delta is True
+    assert session.net_magic_is_exact is True
+    # 余额差值 12742524.4 - 12592524.4 = 150000
+    assert session.net_magic == -150000
+    # 面额推算为 魔力值1000 + 魔力值2000 = 3000，与权威口径不同
+    assert session.magic_gain - session.magic_spent == 3000 - 6000
+
+
+def test_session_without_baseline_falls_back_to_prize_estimate():
+    """缺少余额基线时净收益退回按奖品面额推算。"""
+    stats = load_stats()
+
+    session = stats.SpinSession()
+    session.add([1, 8], 2, magic_after=12592524.4)
+
+    assert session.has_delta is False
+    assert session.net_magic_is_exact is False
+    assert session.net_magic == 3000 - 4000
+
+
+def test_hour_bucket_tracks_balance_delta():
+    """小时归档按余额差值累计真实收益。"""
+    stats = load_stats()
+
+    bucket = stats.HourBucket("2026-12-07 15")
+    bucket.add([1, 7, 8])
+    bucket.add_spent(3 * 2000)
+    bucket.add_delta(-150000)
+
+    summary = stats.summarize_bucket(bucket)
+    assert summary["exact"] is True
+    assert summary["net_magic"] == -150000
+    assert summary["magic_spent"] == 6000
+
+
+def test_vip_conversion_is_covered_by_balance_delta():
+    """VIP 折算的额外魔力由余额差值自动涵盖，无需单独推算。"""
+    stats = load_stats()
+    constants = load_constants()
+
+    # 站点记录中 VIP 折算后的名称仍能还原为同一个奖品 ID
+    assert constants.prize_id_from_log_name("VIP (已折算为 50,000 魔力)") == 5
+    assert constants.prize_id_from_log_name("VIP(7天)") == 5
+
+    session = stats.SpinSession()
+    session.set_baseline(100000.0)
+    # 抽到 2 个 VIP（站点各折算 5 万魔力）与若干普通奖品
+    session.add([5, 5, 1, 7], 4, magic_after=200500.0)
+
+    # 余额差值已包含 VIP 折算的 10 万魔力
+    assert session.net_magic == 100500
+    assert session.magic_gain == 1000
+
+
+def test_log_name_mapping_covers_all_site_names():
+    """站点记录里出现的所有奖品名称都能还原为奖品 ID。"""
+    constants = load_constants()
+
+    expected = {
+        "魔力值1000": 1,
+        "上传量1G": 2,
+        "补签卡1张": 3,
+        "彩虹ID(7天)": 4,
+        "VIP(7天)": 5,
+        "VIP (已折算为 50,000 魔力)": 5,
+        "邀请码(7天)": 6,
+        "谢谢参与": 7,
+        "魔力值2000": 8,
+        "改名卡1张": 9,
+        "上传量2G": 10,
+    }
+    for name, prize_id in expected.items():
+        assert constants.prize_id_from_log_name(name) == prize_id
+
+    assert constants.prize_id_from_log_name("不存在的奖品") is None
+    assert constants.prize_id_from_log_name("") is None
+    assert constants.prize_id_from_log_name(None) is None
+
+
+# ----------------------------------------------------------------------
+# 测试辅助
+# ----------------------------------------------------------------------
+
+
+def collect_models(node):
+    """递归收集表单中的所有 model 名称。"""
+    models = set()
+    if isinstance(node, dict):
+        props = node.get("props")
+        if isinstance(props, dict) and "model" in props:
+            models.add(props["model"])
+        for value in node.values():
+            models |= collect_models(value)
+    elif isinstance(node, list):
+        for item in node:
+            models |= collect_models(item)
+    return models
+
+
+def load_constants():
+    """加载常量模块。"""
+    from conftest import load_submodule
+
+    return load_submodule("constants")
+
+
+def load_stats():
+    """加载统计模块。"""
+    from conftest import load_submodule
+
+    return load_submodule("stats")
+
+
+def load_notify():
+    """加载通知模块。"""
+    from conftest import load_submodule
+
+    return load_submodule("notify")
+
+
+def load_client():
+    """加载客户端模块。"""
+    from conftest import load_submodule
+
+    return load_submodule("client")
+
+
+def load_plugin():
+    """加载插件主模块。"""
+    from conftest import load_plugin as _load
+
+    return _load()
+
+
+def load_client_stub():
+    """构造一个记录调用次数的客户端桩件。"""
+    client_module = load_client()
+
+    class RecordingClient:
+        """记录抽奖调用的客户端。"""
+
+        calls = []
+
+        def __init__(self, cookie):
+            """记录构造入参。"""
+            self.cookie = cookie
+
+        def spin(self, count):
+            """返回固定的奖品列表。"""
+            type(self).calls.append(count)
+            return client_module.SpinResult(
+                prize_ids=[1, 7, 8],
+                new_magic_point=None,
+                extra_message="",
+            )
+
+        def fetch_logs(self, page=1):
+            """返回空的站点记录。"""
+            return {"logs": [], "total": 0, "page": page}
+
+        def fetch_user_info(self):
+            """返回空账户信息。"""
+            return {}
+
+        def close(self):
+            """关闭客户端。"""
+
+    return RecordingClient
