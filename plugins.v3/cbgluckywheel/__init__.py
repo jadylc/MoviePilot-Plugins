@@ -104,7 +104,7 @@ class CbgLuckyWheel(_PluginBase):
     # 插件图标
     plugin_icon = "statistic.png"
     # 插件版本
-    plugin_version = "1.4.0"
+    plugin_version = "1.5.0"
     # 插件作者
     plugin_author = "Jadylc"
     # 作者主页
@@ -576,7 +576,20 @@ class CbgLuckyWheel(_PluginBase):
                             {
                                 "component": "VRow",
                                 "content": self.__build_statistics(records),
-                            }
+                            },
+                            {
+                                "component": "VDivider",
+                                "props": {"class": "my-3"},
+                            },
+                            {
+                                "component": "div",
+                                "props": {"class": "text-subtitle-2 mb-2"},
+                                "text": "收益构成",
+                            },
+                            {
+                                "component": "VRow",
+                                "content": self.__build_earning_breakdown(records),
+                            },
                         ],
                     },
                 ],
@@ -661,35 +674,7 @@ class CbgLuckyWheel(_PluginBase):
                 "component": "VDivider",
                 "props": {"class": "my-4"},
             },
-            {
-                "component": "div",
-                "props": {"class": "text-h6 mb-3"},
-                "text": "🧾 抽奖记录",
-            },
-            {
-                "component": "VTable",
-                "props": {"density": "compact"},
-                "content": [
-                    {
-                        "component": "thead",
-                        "content": [
-                            {
-                                "component": "tr",
-                                "content": [
-                                    {"component": "th", "text": "时间"},
-                                    {"component": "th", "text": "批次"},
-                                    {"component": "th", "text": "抽奖次数"},
-                                    {"component": "th", "text": "中奖明细"},
-                                ],
-                            }
-                        ],
-                    },
-                    {
-                        "component": "tbody",
-                        "content": self.__build_history_rows(records),
-                    },
-                ],
-            },
+            self.__build_history_section(records),
         ]
 
     # ------------------------------------------------------------------
@@ -1040,6 +1025,7 @@ class CbgLuckyWheel(_PluginBase):
         spent = 0
         converted_count = 0
         converted_magic = 0
+        prize_kinds: Dict[str, int] = {}
         for record in records:
             prize_ids = record.get("prize_ids") or []
             total += len(prize_ids)
@@ -1055,19 +1041,20 @@ class CbgLuckyWheel(_PluginBase):
                     magic_gain += prize.converted_magic
                     converted_count += 1
                     converted_magic += prize.converted_magic
-        stats = [
-            CbgLuckyWheel.__info_col("🎯 抽奖次数", total),
-            CbgLuckyWheel.__info_col("🏆 中奖次数", win),
-            CbgLuckyWheel.__info_col("💎 获得魔力", f"{magic_gain:,}"),
-            CbgLuckyWheel.__info_col("📉 净收益", f"{magic_gain - spent:,}"),
+                prize_kinds[prize.kind] = prize_kinds.get(prize.kind, 0) + 1
+        return [
+            CbgLuckyWheel.__info_col("🎯 抽奖次数", f"{total:,}"),
+            CbgLuckyWheel.__info_col("🏆 中奖次数", f"{win:,}"),
+            CbgLuckyWheel.__info_col("💰 收益合计", f"{magic_gain:,}"),
+            CbgLuckyWheel.__info_col("🎫 抽奖消耗", f"{spent:,}"),
+            CbgLuckyWheel.__info_col("📈 净收益", f"{magic_gain - spent:,}"),
+            CbgLuckyWheel.__info_col("💱 折算为魔力", f"{converted_count} 个 / {converted_magic:,}"),
+            CbgLuckyWheel.__info_col("🎁 魔力值奖品", prize_kinds.get("magic", 0)),
+            CbgLuckyWheel.__info_col("📦 道具奖品", prize_kinds.get("item", 0)),
+            CbgLuckyWheel.__info_col("⬆️ 上传量奖品", prize_kinds.get("upload", 0)),
+            CbgLuckyWheel.__info_col("👑 VIP 奖品", prize_kinds.get("vip", 0)),
+            CbgLuckyWheel.__info_col("🍀 谢谢参与", prize_kinds.get("none", 0)),
         ]
-        if converted_count:
-            stats.append(
-                CbgLuckyWheel.__info_col(
-                    "💱 折算收益", f"{converted_count} 个 / {converted_magic:,}"
-                )
-            )
-        return stats
 
     @staticmethod
     def __summary_grid(items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -1152,49 +1139,162 @@ class CbgLuckyWheel(_PluginBase):
         }
 
     @staticmethod
-    def __build_history_rows(records: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-        """构造抽奖记录表格的行。
+    def __build_earning_breakdown(records: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """构造收益构成明细。
 
-        每行对应一批抽奖，展示该批的抽奖次数与中奖明细。
+        把净收益拆成「奖品面额收益」「折算收益」与「抽奖消耗」三部分，
+        说明收益到底来自哪里。
         """
-        if not records:
-            return [
-                {
-                    "component": "tr",
-                    "content": [
-                        {
-                            "component": "td",
-                            "props": {"colspan": 4},
-                            "text": "暂无记录",
-                        }
-                    ],
-                }
-            ]
-        rows = []
-        for record in records[:PAGE_HISTORY_SIZE]:
+        face_magic = 0
+        converted_magic = 0
+        spent = 0
+        for record in records:
             prize_ids = record.get("prize_ids") or []
+            spent += len(prize_ids) * COST_MAGIC_POINT
             converted = is_vip_converted(record.get("extra_message"))
-            wins = []
-            converted_count = 0
             for prize_id in prize_ids:
                 prize = get_prize(prize_id)
-                if not prize.win:
-                    continue
+                if prize.kind == "magic":
+                    face_magic += prize.magic
+                elif converted and prize.converted_magic:
+                    converted_magic += prize.converted_magic
+        return [
+            CbgLuckyWheel.__info_col("💎 奖品面额", f"+{face_magic:,}"),
+            CbgLuckyWheel.__info_col("💱 折算获得", f"+{converted_magic:,}"),
+            CbgLuckyWheel.__info_col("🎫 抽奖消耗", f"-{spent:,}"),
+            CbgLuckyWheel.__info_col("📈 净收益", f"{face_magic + converted_magic - spent:,}"),
+        ]
+
+    @staticmethod
+    def __build_history_section(records: List[Dict[str, Any]]) -> Dict[str, Any]:
+        """构造可折叠的抽奖记录分节。
+
+        记录按「抽奖次数」聚合：同样的批次规模合并成一行，
+        展示批次数量、累计次数与奖品明细，避免逐批平铺。
+        """
+        groups = CbgLuckyWheel.__group_history(records)
+        rows = CbgLuckyWheel.__build_group_rows(groups)
+        table = {
+            "component": "VTable",
+            "props": {"density": "compact"},
+            "content": [
+                {
+                    "component": "thead",
+                    "content": [
+                        {
+                            "component": "tr",
+                            "content": [
+                                {"component": "th", "text": "每批抽数"},
+                                {"component": "th", "text": "批数"},
+                                {"component": "th", "text": "累计抽数"},
+                                {"component": "th", "text": "奖品明细"},
+                            ],
+                        }
+                    ],
+                },
+                {"component": "tbody", "content": rows},
+            ],
+        }
+        total_batches = sum(group["batches"] for group in groups.values())
+        return {
+            "component": "VExpansionPanels",
+            "props": {"variant": "accordion", "multiple": True},
+            "content": [
+                {
+                    "component": "VExpansionPanel",
+                    "content": [
+                        {
+                            "component": "VExpansionPanelTitle",
+                            "content": [
+                                {
+                                    "component": "div",
+                                    "props": {"class": "d-flex align-center"},
+                                    "content": [
+                                        {"component": "span", "text": "🧾 抽奖记录"},
+                                        {"component": "VSpacer"},
+                                        {
+                                            "component": "VChip",
+                                            "props": {
+                                                "size": "x-small",
+                                                "variant": "tonal",
+                                                "color": "primary",
+                                            },
+                                            "text": f"{total_batches} 批 / {len(records)} 条",
+                                        },
+                                    ],
+                                }
+                            ],
+                        },
+                        {
+                            "component": "VExpansionPanelText",
+                            "content": table if groups else [
+                                {
+                                    "component": "div",
+                                    "props": {"class": "text-medium-emphasis"},
+                                    "text": "暂无记录",
+                                }
+                            ],
+                        },
+                    ],
+                }
+            ],
+        }
+
+    @staticmethod
+    def __group_history(records: List[Dict[str, Any]]) -> Dict[int, Dict[str, Any]]:
+        """按每批抽奖次数把记录分组。
+
+        :param records: 抽奖记录列表
+        :return: 以每批抽数为键的分组信息
+        """
+        groups: Dict[int, Dict[str, Any]] = {}
+        for record in records:
+            prize_ids = record.get("prize_ids") or []
+            size = len(prize_ids)
+            group = groups.get(size)
+            if group is None:
+                group = {
+                    "size": size,
+                    "batches": 0,
+                    "draws": 0,
+                    "wins": 0,
+                    "converted_count": 0,
+                    "prizes": {},
+                }
+                groups[size] = group
+            group["batches"] += 1
+            group["draws"] += size
+            converted = is_vip_converted(record.get("extra_message"))
+            for prize_id in prize_ids:
+                prize = get_prize(prize_id)
+                if prize.win:
+                    group["wins"] += 1
                 if converted and prize.converted_magic:
-                    wins.append(f"{prize.name}(折算{prize.converted_magic:,})")
-                    converted_count += 1
-                else:
-                    wins.append(prize.name)
+                    group["converted_count"] += 1
+                group["prizes"][prize.name] = group["prizes"].get(prize.name, 0) + 1
+        return groups
+
+    @staticmethod
+    def __build_group_rows(groups: Dict[int, Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """构造分组后的抽奖记录表格行。"""
+        rows = []
+        for size in sorted(groups, reverse=True):
+            group = groups[size]
+            prizes = group["prizes"]
+            detail = "、".join(
+                f"{name} x {count}"
+                for name, count in sorted(prizes.items(), key=lambda item: item[1], reverse=True)
+            )
+            converted = group["converted_count"]
+            if converted:
+                detail += f"（其中 {converted} 个折算为魔力）"
             rows.append({
                 "component": "tr",
                 "content": [
-                    {"component": "td", "text": record.get("time") or "-"},
-                    {"component": "td", "text": f"{len(prize_ids)} 抽"},
-                    {"component": "td", "text": len(prize_ids) if prize_ids else "-"},
-                    {
-                        "component": "td",
-                        "text": "、".join(wins) if wins else "谢谢参与",
-                    },
+                    {"component": "td", "text": f"{size} 抽"},
+                    {"component": "td", "text": group["batches"]},
+                    {"component": "td", "text": group["draws"]},
+                    {"component": "td", "text": detail or "无"},
                 ],
             })
         return rows

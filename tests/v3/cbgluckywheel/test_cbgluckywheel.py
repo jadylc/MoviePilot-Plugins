@@ -206,7 +206,7 @@ def test_daily_report_aggregates_all_buckets():
     assert "2026-12-07" in text
     assert "抽奖次数：3" in text
     assert "中奖次数：2" in text
-    assert "获得魔力：3,000" in text
+    assert "收益合计：3,000" in text
 
 
 # ----------------------------------------------------------------------
@@ -848,29 +848,102 @@ def test_cookie_falls_back_to_site_managed_value():
     assert plugin._CbgLuckyWheel__get_site_cookie() == "c_secure_pass=fromsite"
 
 
-def test_history_rows_show_site_synced_records():
-    """历史表格同时展示插件记录与站点记录。"""
+def test_history_groups_same_size_batches():
+    """相同批次的抽奖记录合并成一行。"""
+    module = load_plugin()
+    reset_stubs()
+
+    records = [
+        {"time": "2026-12-07 10:00:00", "prize_ids": [1, 7], "magic_gain": 1000},
+        {"time": "2026-12-07 10:05:00", "prize_ids": [1, 7], "magic_gain": 1000},
+        {"time": "2026-12-07 11:00:00", "prize_ids": [7, 7, 8], "magic_gain": 2000},
+    ]
+
+    groups = module.CbgLuckyWheel._CbgLuckyWheel__group_history(records)
+    assert set(groups) == {2, 3}
+    assert groups[2]["batches"] == 2
+    assert groups[2]["draws"] == 4
+    assert groups[3]["batches"] == 1
+    assert groups[3]["draws"] == 3
+
+    rows = module.CbgLuckyWheel._CbgLuckyWheel__build_group_rows(groups)
+    assert len(rows) == 2
+    # 较大的批次排在前面
+    assert rows[0]["content"][0]["text"] == "3 抽"
+    assert rows[0]["content"][1]["text"] == 1
+    assert rows[1]["content"][0]["text"] == "2 抽"
+    assert rows[1]["content"][1]["text"] == 2
+    assert rows[1]["content"][2]["text"] == 4
+    assert "魔力值1000 x 2" in rows[1]["content"][3]["text"]
+
+
+def test_history_group_marks_converted_prizes():
+    """分组明细标出折算的奖品。"""
+    module = load_plugin()
+    reset_stubs()
+
+    records = [
+        {
+            "time": "2026-12-07 10:00:00",
+            "prize_ids": [5, 1],
+            "magic_gain": 51000,
+            "extra_message": "等级已达标，VIP奖励已自动折算为5万魔力",
+        },
+    ]
+
+    groups = module.CbgLuckyWheel._CbgLuckyWheel__group_history(records)
+    assert groups[2]["converted_count"] == 1
+
+    rows = module.CbgLuckyWheel._CbgLuckyWheel__build_group_rows(groups)
+    detail = rows[0]["content"][3]["text"]
+    assert "其中 1 个折算为魔力" in detail
+
+
+def test_history_section_is_collapsible():
+    """抽奖记录区域默认折叠。"""
     module = load_plugin()
     reset_stubs()
 
     plugin = module.CbgLuckyWheel()
     plugin.init_plugin({"enabled": True, "cookie": "c_secure_pass=abc"})
 
-    rows = module.CbgLuckyWheel._CbgLuckyWheel__build_history_rows(
-        [
-            {"time": "2026-12-07 10:00:00", "prize_ids": [1, 7], "magic_gain": 1000},
-            {"time": "2026-12-07 11:00:00", "prize_ids": [7, 7], "magic_gain": 0},
-        ]
+    section = module.CbgLuckyWheel._CbgLuckyWheel__build_history_section(
+        [{"time": "2026-12-07 10:00:00", "prize_ids": [1, 7], "magic_gain": 1000}]
     )
 
-    assert len(rows) == 2
-    first = rows[0]["content"]
-    assert first[1]["text"] == "2 抽"
-    assert first[2]["text"] == 2
-    assert first[3]["text"] == "魔力值1000"
-    second = rows[1]["content"]
-    assert second[1]["text"] == "2 抽"
-    assert second[3]["text"] == "谢谢参与"
+    assert section["component"] == "VExpansionPanels"
+    panel = section["content"][0]
+    assert panel["component"] == "VExpansionPanel"
+    # 标题里带批次概览
+    title_text = str(panel["content"][0])
+    assert "抽奖记录" in title_text
+
+
+def test_earning_breakdown_splits_magic_sources():
+    """收益构成拆出奖品面额、折算与消耗三项。"""
+    module = load_plugin()
+    reset_stubs()
+
+    records = [
+        {
+            "time": "2026-12-07 10:00:00",
+            "prize_ids": [1, 8, 5],
+            "magic_gain": 51000,
+            "extra_message": "等级已达标，VIP奖励已自动折算为5万魔力",
+        },
+    ]
+
+    cols = module.CbgLuckyWheel._CbgLuckyWheel__build_earning_breakdown(records)
+    labels = [col["content"][0]["text"] for col in cols]
+    values = [col["content"][1]["text"] for col in cols]
+    assert "💎 奖品面额" in labels
+    assert "💱 折算获得" in labels
+    assert "🎫 抽奖消耗" in labels
+    # 面额 1000 + 2000 = 3000，折算 50000，消耗 6000
+    assert "+3,000" in values
+    assert "+50,000" in values
+    assert "-6,000" in values
+    assert "47,000" in values
 
 
 def test_session_net_magic_uses_balance_delta():
@@ -1039,7 +1112,7 @@ def test_report_shows_converted_prizes():
 
     text = notify.build_task_report(session)
     # 单独的折算收益行
-    assert "折算收益：2 个奖品折算为 100,000 魔力" in text
+    assert "其中折算获得：2 个奖品被折算为 100,000 魔力" in text
     # 奖品分布里标注折算
     assert "VIP(7天) x 2（其中 2 个折算为 100,000 魔力）" in text
     # 未折算的奖品不带标注
@@ -1055,7 +1128,7 @@ def test_report_without_conversion_has_no_converted_line():
     session.add([1, 7], 2, magic_after=12592524.4)
 
     text = notify.build_task_report(session)
-    assert "折算收益" not in text
+    assert "折算获得" not in text
     assert "魔力值1000 x 1" in text
 
 
@@ -1069,7 +1142,7 @@ def test_hour_report_shows_conversion():
     bucket.add_spent(2 * 2000)
 
     text = notify.build_hour_report(bucket)
-    assert "折算收益：2 个奖品折算为 100,000 魔力" in text
+    assert "其中折算获得：2 个奖品被折算为 100,000 魔力" in text
     assert "VIP(7天) x 2（其中 2 个折算为 100,000 魔力）" in text
 
 

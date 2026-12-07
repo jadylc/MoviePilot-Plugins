@@ -52,10 +52,16 @@ def _prize_lines(prizes: List[Dict[str, Any]], limit: int = 12) -> str:
 
 
 def _converted_line(converted_count: int, converted_magic: int) -> str:
-    """生成折算说明行，没有折算时返回空文本。"""
+    """生成折算说明行，没有折算时返回空文本。
+
+    折算是站点把 VIP 之类的奖品换成魔力值，金额已计入收益合计。
+    """
     if not converted_count:
         return ""
-    return f"  折算收益：{converted_count} 个奖品折算为 {_format_magic(converted_magic)} 魔力\n"
+    return (
+        f"  其中折算获得：{converted_count} 个奖品被折算为 "
+        f"{_format_magic(converted_magic)} 魔力\n"
+    )
 
 
 def _extra_message_lines(messages: List[str]) -> str:
@@ -77,8 +83,8 @@ def build_hour_report(bucket: HourBucket) -> str:
         f"🕐 {summary['hour']} 整点报告\n"
         f"  抽奖次数：{summary['draw_count']}\n"
         f"  中奖次数：{summary['win_count']}\n"
-        f"  获得魔力：{_format_magic(summary['magic_gain'])}\n"
-        f"  消耗魔力：{_format_magic(summary['magic_spent'])}\n"
+        f"  收益合计：{_format_magic(summary['magic_gain'])}\n"
+        f"  抽奖消耗：{_format_magic(summary['magic_spent'])}\n"
         f"  净收益：{_format_magic(summary['net_magic'])}{_net_label(exact)}\n"
         f"{_converted_line(summary.get('converted_count', 0), summary.get('converted_magic', 0))}"
         f"  奖品分布：\n{_prize_lines(summary['prizes'])}"
@@ -96,8 +102,8 @@ def build_task_report(session: SpinSession) -> str:
         f"🎯 本轮抽奖完成\n"
         f"  抽奖次数：{session.draw_count}\n"
         f"  中奖次数：{session.win_count}\n"
-        f"  获得魔力：{_format_magic(session.magic_gain)}\n"
-        f"  消耗魔力：{_format_magic(session.magic_spent)}\n"
+        f"  收益合计：{_format_magic(session.magic_gain)}\n"
+        f"  抽奖消耗：{_format_magic(session.magic_spent)}\n"
         f"  净收益：{_format_magic(session.net_magic)}{_net_label(session.net_magic_is_exact)}\n"
         f"{_converted_line(session.converted_count_total, session.converted_magic_total)}"
         f"  奖品分布：\n{_prize_lines(session.prize_summary())}"
@@ -118,8 +124,8 @@ def build_stop_report(session: SpinSession, reason: str) -> str:
         f"  停止原因：{reason}\n"
         f"  抽奖次数：{session.draw_count}\n"
         f"  中奖次数：{session.win_count}\n"
-        f"  获得魔力：{_format_magic(session.magic_gain)}\n"
-        f"  消耗魔力：{_format_magic(session.magic_spent)}\n"
+        f"  收益合计：{_format_magic(session.magic_gain)}\n"
+        f"  抽奖消耗：{_format_magic(session.magic_spent)}\n"
         f"  净收益：{_format_magic(session.net_magic)}{_net_label(session.net_magic_is_exact)}\n"
         f"{_converted_line(session.converted_count_total, session.converted_magic_total)}"
         f"  奖品分布：\n{_prize_lines(session.prize_summary())}"
@@ -170,8 +176,8 @@ def build_daily_report(buckets: List[HourBucket]) -> str:
         f"📅 {day} 抽奖日报\n"
         f"  抽奖次数：{total_draw}\n"
         f"  中奖次数：{total_win}\n"
-        f"  获得魔力：{_format_magic(total_gain)}\n"
-        f"  消耗魔力：{_format_magic(total_spent)}\n"
+        f"  收益合计：{_format_magic(total_gain)}\n"
+        f"  抽奖消耗：{_format_magic(total_spent)}\n"
         f"  净收益：{_format_magic(total_net)}{_net_label(False)}\n"
         f"{_converted_line(converted_count, converted_magic)}"
         f"  奖品分布：\n{_prize_lines(prizes)}"
