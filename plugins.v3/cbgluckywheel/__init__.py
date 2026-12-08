@@ -105,7 +105,7 @@ class CbgLuckyWheel(_PluginBase):
     # 插件图标
     plugin_icon = "statistic.png"
     # 插件版本
-    plugin_version = "2.1.0"
+    plugin_version = "2.1.1"
     # 插件作者
     plugin_author = "Jadylc"
     # 作者主页
@@ -727,7 +727,7 @@ class CbgLuckyWheel(_PluginBase):
 
             if pending_records:
                 self.__save_records(pending_records)
-            self.__flush_hour_reports(final=True)
+            self.__flush_hour_reports()
 
             if stop_reason:
                 self.__notify("任务提前停止", build_stop_report(session, stop_reason))
@@ -766,23 +766,23 @@ class CbgLuckyWheel(_PluginBase):
         bucket.add_spent(len(record.prize_ids) * COST_MAGIC_POINT)
         self.__save_buckets(buckets)
 
-    def __flush_hour_reports(self, final: bool = False) -> None:
-        """推送已结束但尚未推送的自然小时归档。
+    def __flush_hour_reports(self) -> None:
+        """推送已经结束、尚未推送的自然小时归档。
 
-        :param final: 任务结束时为 True，此时连当前小时一并上报
+        只上报早于当前小时归档：当前小时还没过完，提前上报会把不完整的
+        数据当成整点结果推出去，并标记为已上报，导致该小时后半段的数据
+        再也不会进入时报。当前小时的收尾由日报与任务汇总承担。
         """
         if not self._notify_realtime or not self._notify:
             return
         buckets = self.__get_buckets()
         reported = set(self.get_data("reported_hours") or [])
         current_hour = hour_key()
-        pending = []
-        for key, bucket in buckets.items():
-            if key in reported:
-                continue
-            if not final and key >= current_hour:
-                continue
-            pending.append((key, bucket))
+        pending = [
+            (key, bucket)
+            for key, bucket in buckets.items()
+            if key not in reported and key < current_hour
+        ]
         if not pending:
             return
         for key, bucket in sorted(pending):
