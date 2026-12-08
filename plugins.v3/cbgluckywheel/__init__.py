@@ -6,7 +6,6 @@
 
 import random
 import threading
-from collections import OrderedDict
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -25,13 +24,16 @@ from .client import CbgLuckyWheelClient, SpinError
 from .constants import (
     COST_MAGIC_POINT,
     MAX_HISTORY,
+    MAX_HISTORY_GROUP,
     PAGE_HISTORY_SIZE,
-    PRIZES_BY_NAME,
+    PRIZE_GROUPS,
     SITE_DOMAIN,
     SUPPORTED_COUNTS,
+    USER_INFO_TTL,
     get_prize,
     is_vip_converted,
 )
+from .format import format_number, format_percent, format_signed
 from .notify import (
     build_daily_report,
     build_hour_report,
@@ -105,7 +107,7 @@ class CbgLuckyWheel(_PluginBase):
     # 插件图标
     plugin_icon = "statistic.png"
     # 插件版本
-    plugin_version = "1.9.0"
+    plugin_version = "2.0.0"
     # 插件作者
     plugin_author = "Jadylc"
     # 作者主页
@@ -216,6 +218,13 @@ class CbgLuckyWheel(_PluginBase):
                 "auth": "bear",
                 "summary": "查询抽奖统计汇总",
                 "response_model": Response[SummaryData],
+            },
+            {
+                "path": "/refresh",
+                "endpoint": self.api_refresh,
+                "methods": ["GET"],
+                "auth": "bear",
+                "summary": "强制刷新账户信息",
             },
         ]
 
@@ -529,7 +538,8 @@ class CbgLuckyWheel(_PluginBase):
         """返回插件详情页。
 
         统计数据来自按小时归档的全量汇总，不受抽奖明细条数上限影响；
-        抽奖明细只用于「抽奖记录」分节。
+        抽奖明细只用于「抽奖记录」分节。两个卡片都带刷新按钮，
+        点击后由宿主重新请求本页面。
         """
         records = self.__get_records_raw()
         buckets = list(self.__get_buckets().values())
@@ -541,7 +551,17 @@ class CbgLuckyWheel(_PluginBase):
                 "content": [
                     {
                         "component": "VCardTitle",
-                        "text": "👤 我的信息",
+                        "content": [
+                            {
+                                "component": "div",
+                                "props": {"class": "d-flex align-center"},
+                                "content": [
+                                    {"component": "span", "text": "👤 我的信息"},
+                                    {"component": "VSpacer"},
+                                    self.__refresh_button(),
+                                ],
+                            }
+                        ],
                     },
                     {
                         "component": "VCardText",
@@ -550,7 +570,7 @@ class CbgLuckyWheel(_PluginBase):
                                 "component": "VRow",
                                 "content": [
                                     self.__info_col("用户名", user_info.get("username")),
-                                    self.__info_col("💎 魔力值", user_info.get("bonus")),
+                                    self.__info_col("💎 魔力值", format_number(user_info.get("bonus"))),
                                     self.__info_col("📤 上传量", user_info.get("upload")),
                                     self.__info_col("📥 下载量", user_info.get("download")),
                                 ],
@@ -563,6 +583,11 @@ class CbgLuckyWheel(_PluginBase):
                                     self.__info_col("📋 补签卡", user_info.get("repair_card")),
                                 ],
                             },
+                            {
+                                "component": "div",
+                                "props": {"class": "text-caption text-medium-emphasis mt-2"},
+                                "text": f"采集时间：{user_info.get('updated_at') or '-'}",
+                            },
                         ],
                     },
                 ],
@@ -573,7 +598,17 @@ class CbgLuckyWheel(_PluginBase):
                 "content": [
                     {
                         "component": "VCardTitle",
-                        "text": "📊 抽奖统计",
+                        "content": [
+                            {
+                                "component": "div",
+                                "props": {"class": "d-flex align-center"},
+                                "content": [
+                                    {"component": "span", "text": "📊 抽奖统计"},
+                                    {"component": "VSpacer"},
+                                    self.__refresh_button(),
+                                ],
+                            }
+                        ],
                     },
                     {
                         "component": "VCardText",
@@ -854,11 +889,19 @@ class CbgLuckyWheel(_PluginBase):
         payload = {key: bucket.to_dict() for key, bucket in buckets.items()}
         self.save_data("hour_buckets", payload)
 
-    def __get_user_info(self) -> Dict[str, str]:
-        """读取并缓存站点账户信息。"""
+    def __get_user_info(self, refresh: bool = False) -> Dict[str, str]:
+        """读取站点账户信息。
+
+        缓存带采集时间，超过 USER_INFO_TTL 秒后自动重新采集，
+        避免页面长期显示开户时的旧数据。
+
+        :param refresh: 是否强制重新采集
+        """
         cached = self.get_data("user_info")
-        if isinstance(cached, dict) and cached:
-            return cached
+        if not refresh and isinstance(cached, dict) and cached:
+            fetched = self.__parse_time(cached.get("updated_at"))
+            if fetched and (datetime.now() - fetched).total_seconds() < USER_INFO_TTL:
+                return cached
         cookie = self._cookie or self.__get_site_cookie()
         if not cookie:
             return {
@@ -869,18 +912,55 @@ class CbgLuckyWheel(_PluginBase):
                 "ratio": "",
                 "invite": "",
                 "repair_card": "",
+                "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
             }
         client = CbgLuckyWheelClient(cookie)
         try:
             info = client.fetch_user_info()
         finally:
             client.close()
+        info["updated_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         self.save_data("user_info", info)
         return info
+
+    @staticmethod
+    def __parse_time(text: Any) -> Optional[datetime]:
+        """解析缓存的采集时间，格式无法识别时返回 None。"""
+        if not isinstance(text, str) or not text:
+            return None
+        try:
+            return datetime.strptime(text, "%Y-%m-%d %H:%M:%S")
+        except ValueError:
+            return None
 
     # ------------------------------------------------------------------
     # 页面组件
     # ------------------------------------------------------------------
+
+    def __refresh_button(self) -> Dict[str, Any]:
+        """构造刷新按钮。
+
+        前端 PageRender 会把 ``events`` 里的每一项绑定成组件事件，
+        点击后调用声明的接口，并在成功后重新请求插件页面。
+        这里指向只读的汇总接口，刷新本身没有副作用。
+        """
+        return {
+            "component": "VBtn",
+            "props": {
+                "size": "x-small",
+                "variant": "tonal",
+                "color": "primary",
+                "prependIcon": "mdi-refresh",
+            },
+            "text": "刷新",
+            "events": {
+                "click": {
+                    "api": f"plugin/{self.__class__.__name__}/refresh",
+                    "method": "GET",
+                    "params": {},
+                }
+            },
+        }
 
     @staticmethod
     def __info_col(label: str, value: Any) -> Dict[str, Any]:
@@ -907,40 +987,57 @@ class CbgLuckyWheel(_PluginBase):
         """构造详情页顶部的统计卡片。
 
         数据来自按小时归档的全量汇总，不受抽奖明细条数上限影响。
-        收益口径与通知一致：奖品面额加站点说明的折算金额，再减去抽奖消耗。
+        收益口径与通知一致：奖品面额加站点折算金额，再减去抽奖消耗。
+        折算并入对应奖品展示，不再单列统计项。
         """
         total = 0
         win = 0
         face_magic = 0
         spent = 0
-        converted_count = 0
         converted_magic = 0
-        prize_kinds: Dict[str, int] = {}
+        counts: Dict[str, int] = {}
         for bucket in buckets:
             total += bucket.draw_count
             win += bucket.win_count
             spent += bucket.magic_spent or bucket.draw_count * COST_MAGIC_POINT
             face_magic += sum(stat.magic for stat in bucket.prizes.values())
-            converted_count += bucket.effective_converted_count()
             converted_magic += bucket.effective_converted_magic()
             for stat in bucket.prizes.values():
-                prize = PRIZES_BY_NAME.get(stat.name)
-                kind = prize.kind if prize else "unknown"
-                prize_kinds[kind] = prize_kinds.get(kind, 0) + stat.count
+                counts[stat.name] = counts.get(stat.name, 0) + stat.count
         magic_gain = face_magic + converted_magic
-        return [
-            CbgLuckyWheel.__info_col("🎯 抽奖次数", f"{total:,}"),
-            CbgLuckyWheel.__info_col("🏆 中奖次数", f"{win:,}"),
-            CbgLuckyWheel.__info_col("💰 收益合计", f"{magic_gain:,}"),
-            CbgLuckyWheel.__info_col("🎫 抽奖消耗", f"{spent:,}"),
-            CbgLuckyWheel.__info_col("📈 净收益", f"{magic_gain - spent:,}"),
-            CbgLuckyWheel.__info_col("💱 折算为魔力", f"{converted_count} 个 / {converted_magic:,}"),
-            CbgLuckyWheel.__info_col("🎁 魔力值奖品", prize_kinds.get("magic", 0)),
-            CbgLuckyWheel.__info_col("📦 道具奖品", prize_kinds.get("item", 0)),
-            CbgLuckyWheel.__info_col("⬆️ 上传量奖品", prize_kinds.get("upload", 0)),
-            CbgLuckyWheel.__info_col("👑 VIP 奖品", prize_kinds.get("vip", 0)),
-            CbgLuckyWheel.__info_col("🍀 谢谢参与", prize_kinds.get("none", 0)),
+        cards = [
+            CbgLuckyWheel.__info_col("🎯 抽奖次数", format_number(total)),
+            CbgLuckyWheel.__info_col("🏆 中奖次数", f"{format_number(win)}（{format_percent(win, total)}）"),
+            CbgLuckyWheel.__info_col("💰 收益合计", format_number(magic_gain)),
+            CbgLuckyWheel.__info_col("🎫 抽奖消耗", format_number(spent)),
+            CbgLuckyWheel.__info_col("📈 净收益", format_signed(magic_gain - spent)),
         ]
+        # 逐类奖品给出具体名称与数量，折算金额并入 VIP 一项
+        for label, names in PRIZE_GROUPS:
+            items = []
+            for name in names:
+                count = counts.get(name, 0)
+                if not count:
+                    continue
+                items.append(f"{name} {format_number(count)}")
+            if not items:
+                continue
+            total_in_group = sum(counts.get(name, 0) for name in names)
+            cards.append(
+                CbgLuckyWheel.__info_col(
+                    label,
+                    f"{format_number(total_in_group)} 个（{'、'.join(items)}）",
+                )
+            )
+        if converted_magic:
+            vip_count = counts.get("VIP(7天)", 0)
+            cards.append(
+                CbgLuckyWheel.__info_col(
+                    "👑 VIP 折算",
+                    f"{format_number(vip_count)} 个 / {format_number(converted_magic)} 魔力",
+                )
+            )
+        return cards
 
     @staticmethod
     def __build_earning_breakdown(buckets: List[HourBucket]) -> List[Dict[str, Any]]:
@@ -957,10 +1054,10 @@ class CbgLuckyWheel(_PluginBase):
             face_magic += sum(stat.magic for stat in bucket.prizes.values())
             converted_magic += bucket.effective_converted_magic()
         return [
-            CbgLuckyWheel.__info_col("💎 奖品面额", f"+{face_magic:,}"),
-            CbgLuckyWheel.__info_col("💱 折算获得", f"+{converted_magic:,}"),
-            CbgLuckyWheel.__info_col("🎫 抽奖消耗", f"-{spent:,}"),
-            CbgLuckyWheel.__info_col("📈 净收益", f"{face_magic + converted_magic - spent:,}"),
+            CbgLuckyWheel.__info_col("💎 奖品面额", format_signed(face_magic)),
+            CbgLuckyWheel.__info_col("💱 折算获得", format_signed(converted_magic)),
+            CbgLuckyWheel.__info_col("🎫 抽奖消耗", format_signed(-spent)),
+            CbgLuckyWheel.__info_col("📈 净收益", format_signed(face_magic + converted_magic - spent)),
         ]
 
     @staticmethod
@@ -1051,11 +1148,11 @@ class CbgLuckyWheel(_PluginBase):
                 "component": "tr",
                 "content": [
                     {"component": "td", "text": bucket.hour or "-"},
-                    {"component": "td", "text": f"{bucket.draw_count:,}"},
-                    {"component": "td", "text": f"+{face_magic:,}"},
-                    {"component": "td", "text": f"+{converted_magic:,}"},
-                    {"component": "td", "text": f"-{spent:,}"},
-                    {"component": "td", "text": f"{net:,}"},
+                    {"component": "td", "text": format_number(bucket.draw_count)},
+                    {"component": "td", "text": format_signed(face_magic)},
+                    {"component": "td", "text": format_signed(converted_magic)},
+                    {"component": "td", "text": format_signed(-spent)},
+                    {"component": "td", "text": format_signed(net)},
                 ],
             })
         return rows
@@ -1079,7 +1176,7 @@ class CbgLuckyWheel(_PluginBase):
                         {
                             "component": "tr",
                             "content": [
-                                {"component": "th", "text": "小时"},
+                                {"component": "th", "text": "时间"},
                                 {"component": "th", "text": "每批抽数"},
                                 {"component": "th", "text": "批数"},
                                 {"component": "th", "text": "累计抽数"},
@@ -1138,35 +1235,39 @@ class CbgLuckyWheel(_PluginBase):
 
     @staticmethod
     def __group_history(records: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-        """按「自然小时 + 每批抽数」把记录分组。
+        """把抽奖记录按相邻同规格批次合并。
 
-        只用每批抽数分组会让连续的 100 连全部塌成一行、时间线丢失，
-        因此再按小时切分，既能合并同质批次，又保留时间维度。
+        只合并时间上连续、每批抽数相同的记录，不做跨小时归并——
+        跨小时的时间线已经由「按小时统计」承载，这里重复归并没有意义。
+        同时最多合并 MAX_HISTORY_GROUP 条，避免长期运行时一次渲染过多行。
 
-        :param records: 抽奖记录列表
-        :return: 分组信息列表，按小时倒序、同一小时内按每批抽数倒序
+        :param records: 抽奖记录列表，按时间倒序
+        :return: 分组信息列表
         """
-        ordered: "OrderedDict[Tuple[str, int], Dict[str, Any]]" = OrderedDict()
-        for record in records:
+        groups: List[Dict[str, Any]] = []
+        for record in records[:MAX_HISTORY_GROUP * 20]:
             prize_ids = record.get("prize_ids") or []
             size = len(prize_ids)
             stamp = str(record.get("time") or "")
-            hour = stamp[:13] if len(stamp) >= 13 else stamp
-            key = (hour, size)
-            group = ordered.get(key)
-            if group is None:
-                group = {
-                    "hour": hour,
-                    "size": size,
-                    "batches": 0,
-                    "draws": 0,
-                    "wins": 0,
-                    "converted_count": 0,
-                    "prizes": {},
-                }
-                ordered[key] = group
-            group["batches"] += 1
-            group["draws"] += size
+            last = groups[-1] if groups else None
+            if last is not None and last["size"] == size:
+                last["batches"] += 1
+                last["draws"] += size
+                last["end_time"] = stamp
+            else:
+                groups.append(
+                    {
+                        "size": size,
+                        "batches": 1,
+                        "draws": size,
+                        "start_time": stamp,
+                        "end_time": stamp,
+                        "wins": 0,
+                        "converted_count": 0,
+                        "prizes": {},
+                    }
+                )
+            group = groups[-1]
             converted = is_vip_converted(record.get("extra_message"))
             for prize_id in prize_ids:
                 prize = get_prize(prize_id)
@@ -1175,32 +1276,33 @@ class CbgLuckyWheel(_PluginBase):
                 if converted and prize.converted_magic:
                     group["converted_count"] += 1
                 group["prizes"][prize.name] = group["prizes"].get(prize.name, 0) + 1
-        return list(ordered.values())
+            if len(groups) >= MAX_HISTORY_GROUP:
+                break
+        return groups
 
     @staticmethod
     def __build_group_rows(groups: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-        """构造分组后的抽奖记录表格行，按小时倒序、批次规模倒序排列。"""
+        """构造分组后的抽奖记录表格行。"""
         rows = []
-        for group in sorted(
-            groups,
-            key=lambda item: (item["hour"], item["size"]),
-            reverse=True,
-        ):
+        for group in groups:
             prizes = group["prizes"]
             detail = "、".join(
-                f"{name} x {count}"
+                f"{name} x {format_number(count)}"
                 for name, count in sorted(prizes.items(), key=lambda item: item[1], reverse=True)
             )
             converted = group["converted_count"]
             if converted:
-                detail += f"（其中 {converted} 个折算为魔力）"
+                detail += f"（其中 {format_number(converted)} 个折算为魔力）"
+            start = group["start_time"]
+            end = group["end_time"]
+            span = start if start == end else f"{start} ~ {end}"
             rows.append({
                 "component": "tr",
                 "content": [
-                    {"component": "td", "text": group["hour"] or "-"},
+                    {"component": "td", "text": span or "-"},
                     {"component": "td", "text": f"{group['size']} 抽"},
-                    {"component": "td", "text": group["batches"]},
-                    {"component": "td", "text": group["draws"]},
+                    {"component": "td", "text": format_number(group["batches"])},
+                    {"component": "td", "text": format_number(group["draws"])},
                     {"component": "td", "text": detail or "无"},
                 ],
             })
@@ -1262,6 +1364,22 @@ class CbgLuckyWheel(_PluginBase):
     # ------------------------------------------------------------------
     # 接口与事件
     # ------------------------------------------------------------------
+
+    def api_refresh(self) -> Response[dict]:
+        """强制重新采集账户信息，供详情页刷新按钮调用。
+
+        采集完成后前端会重新请求页面，因此这里只返回采集结果摘要。
+        """
+        info = self.__get_user_info(refresh=True)
+        return Response(
+            success=True,
+            message="已刷新",
+            data={
+                "username": info.get("username") or "",
+                "bonus": info.get("bonus") or "",
+                "updated_at": info.get("updated_at") or "",
+            },
+        )
 
     def api_history(self) -> Response[HistoryData]:
         """返回抽奖历史记录。"""

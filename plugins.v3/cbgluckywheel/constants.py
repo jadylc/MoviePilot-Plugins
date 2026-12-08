@@ -7,7 +7,7 @@
 名称到 ID 的反向映射，用于把站点记录还原成奖品 ID。
 """
 
-from typing import Dict, List, NamedTuple
+from typing import Dict, List, NamedTuple, Tuple
 
 # 藏宝阁站点地址
 SITE_BASE_URL = "https://cangbao.ge"
@@ -31,6 +31,12 @@ REQUEST_TIMEOUT = 30
 
 # 详情页展示的历史条数
 PAGE_HISTORY_SIZE = 50
+
+# 「抽奖记录」分节最多展示的分组行数，避免长期运行后一次渲染过多行
+MAX_HISTORY_GROUP = 50
+
+# 账户信息缓存的过期时间（秒），过期后页面会重新采集
+USER_INFO_TTL = 300
 
 
 class Prize(NamedTuple):
@@ -70,6 +76,15 @@ PRIZE_ORDER: List[int] = [1, 2, 3, 4, 5, 6, 9, 7, 8, 10]
 
 # 奖品名称到奖品定义的索引，用于从小时归档里的奖品名称还原奖品归类
 PRIZES_BY_NAME: Dict[str, Prize] = {prize.name: prize for prize in PRIZES.values()}
+
+# 统计页按奖品类别展示时的分组与顺序，category 名称直接作为卡片标题
+PRIZE_GROUPS: List[Tuple[str, List[str]]] = [
+    ("💎 魔力值奖品", ["魔力值1000", "魔力值2000"]),
+    ("👑 VIP", ["VIP(7天)"]),
+    ("⬆️ 上传量奖品", ["上传量1G", "上传量2G"]),
+    ("🎁 道具奖品", ["补签卡1张", "彩虹ID(7天)", "邀请码(7天)", "改名卡1张"]),
+    ("🍀 谢谢参与", ["谢谢参与"]),
+]
 
 # 未在映射表中的奖品 ID 使用的占位名称
 UNKNOWN_PRIZE_NAME = "未知奖品"
