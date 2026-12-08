@@ -25,13 +25,13 @@ from .constants import (
     COST_MAGIC_POINT,
     MAX_HISTORY,
     PAGE_HISTORY_SIZE,
-    PRIZE_GROUPS,
+    PRIZES_BY_NAME,
     SITE_DOMAIN,
     SUPPORTED_COUNTS,
     USER_INFO_TTL,
     is_vip_converted,
 )
-from .format import format_number, format_percent, format_signed
+from .format import format_number, format_signed
 from .notify import (
     build_daily_report,
     build_hour_report,
@@ -105,7 +105,7 @@ class CbgLuckyWheel(_PluginBase):
     # 插件图标
     plugin_icon = "statistic.png"
     # 插件版本
-    plugin_version = "2.1.1"
+    plugin_version = "2.2.0"
     # 插件作者
     plugin_author = "Jadylc"
     # 作者主页
@@ -977,16 +977,20 @@ class CbgLuckyWheel(_PluginBase):
     def __build_statistics(buckets: List[HourBucket]) -> List[Dict[str, Any]]:
         """构造详情页顶部的统计卡片。
 
-        数据来自按小时归档的全量汇总，不受抽奖明细条数上限影响。
-        收益口径与通知一致：奖品面额加站点折算金额，再减去抽奖消耗。
-        折算并入对应奖品展示，不再单列统计项。
+        展示有实际意义的合计值而非奖品件数：
+        魔力值看总额、上传量看总容量、VIP 看次数与折算金额，
+        道具按时长或张数累计，未中奖单独给次数与占比。
         """
         total = 0
         win = 0
-        face_magic = 0
         spent = 0
+        face_magic = 0
         converted_magic = 0
-        counts: Dict[str, int] = {}
+        upload_gb = 0
+        vip_count = 0
+        none_count = 0
+        # 道具按单位累计：张/天/个分别归并
+        item_totals: Dict[Tuple[str, str], int] = {}
         for bucket in buckets:
             total += bucket.draw_count
             win += bucket.win_count
@@ -994,39 +998,42 @@ class CbgLuckyWheel(_PluginBase):
             face_magic += sum(stat.magic for stat in bucket.prizes.values())
             converted_magic += bucket.effective_converted_magic()
             for stat in bucket.prizes.values():
-                counts[stat.name] = counts.get(stat.name, 0) + stat.count
+                prize = PRIZES_BY_NAME.get(stat.name)
+                if prize is None:
+                    continue
+                if prize.kind == "upload":
+                    upload_gb += stat.count * prize.count
+                elif prize.kind == "vip":
+                    vip_count += stat.count
+                elif prize.kind == "none":
+                    none_count += stat.count
+                elif prize.kind == "item":
+                    key = (prize.name, prize.unit)
+                    item_totals[key] = item_totals.get(key, 0) + stat.count * prize.count
         magic_gain = face_magic + converted_magic
         cards = [
-            CbgLuckyWheel.__info_col("🎯 抽奖次数", format_number(total)),
-            CbgLuckyWheel.__info_col("🏆 中奖次数", f"{format_number(win)}（{format_percent(win, total)}）"),
-            CbgLuckyWheel.__info_col("💰 收益合计", format_number(magic_gain)),
-            CbgLuckyWheel.__info_col("🎫 抽奖消耗", format_number(spent)),
-            CbgLuckyWheel.__info_col("📈 净收益", format_signed(magic_gain - spent)),
+            CbgLuckyWheel.__info_col(
+                "🎯 抽奖次数",
+                f"{format_number(total)}（中奖 {format_number(win)}，"
+                f"未中奖 {format_number(none_count)}）",
+            ),
+            CbgLuckyWheel.__info_col("🎫 抽奖消耗", f"{format_number(spent)} 魔力"),
+            CbgLuckyWheel.__info_col("💰 魔力值收益", f"{format_number(face_magic)} 魔力"),
+            CbgLuckyWheel.__info_col(
+                "👑 VIP",
+                f"{format_number(vip_count)} 次 / 折合 {format_number(converted_magic)} 魔力",
+            ),
+            CbgLuckyWheel.__info_col("⬆️ 上传量", f"{format_number(upload_gb)} GB"),
+            CbgLuckyWheel.__info_col("📈 净收益", f"{format_signed(magic_gain - spent)} 魔力"),
         ]
-        # 逐类奖品给出具体名称与数量，折算金额并入 VIP 一项
-        for label, names in PRIZE_GROUPS:
-            items = []
-            for name in names:
-                count = counts.get(name, 0)
-                if not count:
-                    continue
-                items.append(f"{name} {format_number(count)}")
-            if not items:
+        # 道具按实际单位累计，同单位合并展示
+        for (name, unit), amount in sorted(
+            item_totals.items(), key=lambda item: item[1], reverse=True
+        ):
+            if not amount:
                 continue
-            total_in_group = sum(counts.get(name, 0) for name in names)
             cards.append(
-                CbgLuckyWheel.__info_col(
-                    label,
-                    f"{format_number(total_in_group)} 个（{'、'.join(items)}）",
-                )
-            )
-        if converted_magic:
-            vip_count = counts.get("VIP(7天)", 0)
-            cards.append(
-                CbgLuckyWheel.__info_col(
-                    "👑 VIP 折算",
-                    f"{format_number(vip_count)} 个 / {format_number(converted_magic)} 魔力",
-                )
+                CbgLuckyWheel.__info_col(f"🎁 {name}", f"{format_number(amount)} {unit}")
             )
         return cards
 

@@ -7,7 +7,7 @@
 名称到 ID 的反向映射，用于把站点记录还原成奖品 ID。
 """
 
-from typing import Dict, List, NamedTuple, Tuple
+from typing import Dict, List, NamedTuple
 
 # 藏宝阁站点地址
 SITE_BASE_URL = "https://cangbao.ge"
@@ -45,27 +45,30 @@ class Prize(NamedTuple):
     kind: str
     # 魔力值奖品对应收益，其它类型为 0
     magic: int = 0
-    # 道具类奖品对应数量
+    # 单次中奖对应的数量（上传量按 G 计，时长类按天计）
     count: int = 0
     # 是否为有效中奖
     win: bool = True
     # 等级达标时该奖品被折算成的魔力值，未折算为 0
     converted_magic: int = 0
+    # 展示单位，如「张」「天」「个」
+    unit: str = "个"
 
 
 # 转盘奖品映射，取自站点 luckywheel.php 页面下发的 INITIAL_PRIZES
 PRIZES: Dict[int, Prize] = {
     1: Prize(1, "魔力值1000", "magic", magic=1000),
-    2: Prize(2, "上传量1G", "upload", count=1),
-    3: Prize(3, "补签卡1张", "item", count=1),
-    4: Prize(4, "彩虹ID(7天)", "item"),
+    2: Prize(2, "上传量1G", "upload", count=1, unit="G"),
+    3: Prize(3, "补签卡1张", "item", count=1, unit="张"),
+    # 彩虹 ID 每次中奖增加 7 天有效期
+    4: Prize(4, "彩虹ID(7天)", "item", count=7, unit="天"),
     # 等级达标时 VIP 会被折算为 5 万魔力，站点通过 extra_message 告知
-    5: Prize(5, "VIP(7天)", "vip", converted_magic=50000),
-    6: Prize(6, "邀请码(7天)", "item"),
+    5: Prize(5, "VIP(7天)", "vip", converted_magic=50000, unit="次"),
+    6: Prize(6, "邀请码(7天)", "item", count=1, unit="个"),
     7: Prize(7, "谢谢参与", "none", win=False),
     8: Prize(8, "魔力值2000", "magic", magic=2000),
-    9: Prize(9, "改名卡1张", "item", count=1),
-    10: Prize(10, "上传量2G", "upload", count=2),
+    9: Prize(9, "改名卡1张", "item", count=1, unit="张"),
+    10: Prize(10, "上传量2G", "upload", count=2, unit="G"),
 }
 
 # 站点返回奖品 ID 列表时的顺序，与页面转盘顺序一致
@@ -73,15 +76,6 @@ PRIZE_ORDER: List[int] = [1, 2, 3, 4, 5, 6, 9, 7, 8, 10]
 
 # 奖品名称到奖品定义的索引，用于从小时归档里的奖品名称还原奖品归类
 PRIZES_BY_NAME: Dict[str, Prize] = {prize.name: prize for prize in PRIZES.values()}
-
-# 统计页按奖品类别展示时的分组与顺序，category 名称直接作为卡片标题
-PRIZE_GROUPS: List[Tuple[str, List[str]]] = [
-    ("💎 魔力值奖品", ["魔力值1000", "魔力值2000"]),
-    ("👑 VIP", ["VIP(7天)"]),
-    ("⬆️ 上传量奖品", ["上传量1G", "上传量2G"]),
-    ("🎁 道具奖品", ["补签卡1张", "彩虹ID(7天)", "邀请码(7天)", "改名卡1张"]),
-    ("🍀 谢谢参与", ["谢谢参与"]),
-]
 
 # 未在映射表中的奖品 ID 使用的占位名称
 UNKNOWN_PRIZE_NAME = "未知奖品"

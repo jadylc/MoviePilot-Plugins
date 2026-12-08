@@ -8,7 +8,7 @@
 
 from typing import Any, Dict, List
 
-from .constants import COST_MAGIC_POINT
+from .constants import COST_MAGIC_POINT, PRIZES_BY_NAME
 from .format import format_number, format_percent, format_signed
 from .stats import HourBucket, SpinSession, summarize_bucket
 
@@ -25,7 +25,7 @@ def _net_label(exact: bool) -> str:
 def _prize_lines(prizes: List[Dict[str, Any]], total: int, limit: int = 12) -> str:
     """把奖品分布渲染为多行文本。
 
-    每行附带该奖品占全部抽奖次数的比例，便于对比实际概率。
+    每行附带上榜奖品占全部抽奖次数的比例，道具类按实际单位折算总量。
 
     :param prizes: 奖品分布列表
     :param total: 本次统计的抽奖总次数，用于计算概率
@@ -38,10 +38,31 @@ def _prize_lines(prizes: List[Dict[str, Any]], total: int, limit: int = 12) -> s
         name = item.get("name") or "未知"
         count = item.get("count") or 0
         percent = format_percent(count, total)
-        lines.append(f"  {name} x {format_number(count)}（{percent}）")
+        lines.append(f"  {name} {_prize_amount(name, count)}（{percent}）")
     if len(prizes) > limit:
         lines.append(f"  等共 {len(prizes)} 种奖品")
     return "\n".join(lines)
+
+
+def _prize_amount(name: str, count: int) -> str:
+    """按奖品类型给出带单位的数量。
+
+    时长类道具折算成总天数（如彩虹 ID 每次 7 天），
+    件数类道具给出张数或个数，其余按中奖次数描述。
+
+    :param name: 奖品名称
+    :param count: 中奖次数
+    :return: 形如 ``63,000 天`` 的数量文本
+    """
+    prize = PRIZES_BY_NAME.get(name)
+    if prize is None:
+        return f"{format_number(count)} 次"
+    if prize.kind == "item":
+        total = count * prize.count
+        return f"{format_number(total)} {prize.unit}"
+    if prize.kind == "upload":
+        return f"{format_number(count * prize.count)} GB"
+    return f"{format_number(count)} 次"
 
 
 def _extra_message_lines(messages: List[str]) -> str:
@@ -62,9 +83,8 @@ def _summary_lines(
 ) -> str:
     """渲染通用的统计正文，供各类报告复用。"""
     return (
-        f"  抽奖次数：{format_number(draw_count)}\n"
-        f"  中奖次数：{format_number(win_count)}"
-        f"（{format_percent(win_count, draw_count)}）\n"
+        f"  抽奖次数：{format_number(draw_count)}"
+        f"（中奖 {format_number(win_count)}，未中奖 {format_number(draw_count - win_count)}）\n"
         f"  收益合计：{format_number(magic_gain)}\n"
         f"  抽奖消耗：{format_number(magic_spent)}\n"
         f"  净收益：{format_signed(net_magic)}{_net_label(exact)}\n"
