@@ -31,7 +31,15 @@ from .constants import (
     USER_INFO_TTL,
     is_vip_converted,
 )
-from .format import format_number, format_signed
+from .format import (
+    format_amount,
+    format_count,
+    format_days,
+    format_number,
+    format_signed,
+    format_signed_amount,
+    format_size,
+)
 from .notify import (
     build_daily_report,
     build_hour_report,
@@ -105,7 +113,7 @@ class CbgLuckyWheel(_PluginBase):
     # 插件图标
     plugin_icon = "statistic.png"
     # 插件版本
-    plugin_version = "2.2.0"
+    plugin_version = "2.3.0"
     # 插件作者
     plugin_author = "Jadylc"
     # 作者主页
@@ -714,8 +722,11 @@ class CbgLuckyWheel(_PluginBase):
                         f"累计 {session.draw_count} 抽，中奖 {session.win_count} 次"
                     )
 
-                # 跨自然小时时立即归档上报，避免长循环把多小时的统计压在一起
-                self.__flush_hour_reports()
+                # 跨自然小时时立即归档上报，避免长循环把多小时的统计压在一起。
+                # 已被要求停止时不再上报，否则时报会和停止通知挤在一起，
+                # 让人误以为是停止动作触发了整点推送。
+                if not stop_event.is_set():
+                    self.__flush_hour_reports()
 
                 if not self._loop_forever and index >= self._rounds:
                     break
@@ -727,11 +738,15 @@ class CbgLuckyWheel(_PluginBase):
 
             if pending_records:
                 self.__save_records(pending_records)
-            self.__flush_hour_reports()
 
+            # 停止时补报整点时报会和停止通知挤在一起，让人误以为是停止触发的。
+            # 已结束但未上报的小时留给下一轮循环跨小时时正常推送即可，
+            # 这里再推一次只会造成困惑。
             if stop_reason:
                 self.__notify("任务提前停止", build_stop_report(session, stop_reason))
             else:
+                # 正常跑完时补一次，避免最后一轮恰好跨过整点而漏报
+                self.__flush_hour_reports()
                 self.__notify("任务完成", build_task_report(session))
         except Exception as err:  # noqa: BLE001 - 后台任务需记录异常而不是静默退出
             logger.error(f"藏宝阁抽奖：任务异常：{err}", exc_info=True)
@@ -1014,27 +1029,26 @@ class CbgLuckyWheel(_PluginBase):
         cards = [
             CbgLuckyWheel.__info_col(
                 "🎯 抽奖次数",
-                f"{format_number(total)}（中奖 {format_number(win)}，"
-                f"未中奖 {format_number(none_count)}）",
+                f"{format_count(total)}（中奖 {format_count(win)}，"
+                f"未中奖 {format_count(none_count)}）",
             ),
-            CbgLuckyWheel.__info_col("🎫 抽奖消耗", f"{format_number(spent)} 魔力"),
-            CbgLuckyWheel.__info_col("💰 魔力值收益", f"{format_number(face_magic)} 魔力"),
+            CbgLuckyWheel.__info_col("🎫 抽奖消耗", f"{format_amount(spent)} 魔力"),
+            CbgLuckyWheel.__info_col("💰 魔力值收益", f"{format_amount(face_magic)} 魔力"),
             CbgLuckyWheel.__info_col(
                 "👑 VIP",
-                f"{format_number(vip_count)} 次 / 折合 {format_number(converted_magic)} 魔力",
+                f"{format_count(vip_count)} 次 / 折合 {format_amount(converted_magic)} 魔力",
             ),
-            CbgLuckyWheel.__info_col("⬆️ 上传量", f"{format_number(upload_gb)} GB"),
-            CbgLuckyWheel.__info_col("📈 净收益", f"{format_signed(magic_gain - spent)} 魔力"),
+            CbgLuckyWheel.__info_col("⬆️ 上传量", format_size(upload_gb)),
+            CbgLuckyWheel.__info_col("📈 净收益", f"{format_signed_amount(magic_gain - spent)} 魔力"),
         ]
-        # 道具按实际单位累计，同单位合并展示
+        # 道具按实际单位累计：天数进位成年、件数按万压缩
         for (name, unit), amount in sorted(
             item_totals.items(), key=lambda item: item[1], reverse=True
         ):
             if not amount:
                 continue
-            cards.append(
-                CbgLuckyWheel.__info_col(f"🎁 {name}", f"{format_number(amount)} {unit}")
-            )
+            value = format_days(amount) if unit == "天" else f"{format_count(amount)} {unit}"
+            cards.append(CbgLuckyWheel.__info_col(f"🎁 {name}", value))
         return cards
 
     @staticmethod

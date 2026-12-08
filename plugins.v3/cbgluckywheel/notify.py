@@ -9,7 +9,13 @@
 from typing import Any, Dict, List
 
 from .constants import COST_MAGIC_POINT, PRIZES_BY_NAME
-from .format import format_number, format_percent, format_signed
+from .format import (
+    format_days,
+    format_number,
+    format_percent,
+    format_signed,
+    format_size,
+)
 from .stats import HourBucket, SpinSession, summarize_bucket
 
 
@@ -59,9 +65,11 @@ def _prize_amount(name: str, count: int) -> str:
         return f"{format_number(count)} 次"
     if prize.kind == "item":
         total = count * prize.count
+        if prize.unit == "天":
+            return format_days(total)
         return f"{format_number(total)} {prize.unit}"
     if prize.kind == "upload":
-        return f"{format_number(count * prize.count)} GB"
+        return format_size(count * prize.count)
     return f"{format_number(count)} 次"
 
 
