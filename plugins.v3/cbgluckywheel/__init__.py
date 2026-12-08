@@ -24,13 +24,11 @@ from .client import CbgLuckyWheelClient, SpinError
 from .constants import (
     COST_MAGIC_POINT,
     MAX_HISTORY,
-    MAX_HISTORY_GROUP,
     PAGE_HISTORY_SIZE,
     PRIZE_GROUPS,
     SITE_DOMAIN,
     SUPPORTED_COUNTS,
     USER_INFO_TTL,
-    get_prize,
     is_vip_converted,
 )
 from .format import format_number, format_percent, format_signed
@@ -107,7 +105,7 @@ class CbgLuckyWheel(_PluginBase):
     # 插件图标
     plugin_icon = "statistic.png"
     # 插件版本
-    plugin_version = "2.0.0"
+    plugin_version = "2.1.0"
     # 插件作者
     plugin_author = "Jadylc"
     # 作者主页
@@ -537,11 +535,9 @@ class CbgLuckyWheel(_PluginBase):
     def get_page(self) -> List[dict]:
         """返回插件详情页。
 
-        统计数据来自按小时归档的全量汇总，不受抽奖明细条数上限影响；
-        抽奖明细只用于「抽奖记录」分节。两个卡片都带刷新按钮，
-        点击后由宿主重新请求本页面。
+        统计数据来自按小时归档的全量汇总，不受抽奖明细条数上限影响。
+        两个卡片都带刷新按钮，点击后由宿主重新请求本页面。
         """
-        records = self.__get_records_raw()
         buckets = list(self.__get_buckets().values())
         user_info = self.__get_user_info()
         return [
@@ -639,11 +635,6 @@ class CbgLuckyWheel(_PluginBase):
                 "props": {"class": "my-4"},
             },
             self.__build_hourly_magic_section(buckets),
-            {
-                "component": "VDivider",
-                "props": {"class": "my-4"},
-            },
-            self.__build_history_section(records),
         ]
 
     # ------------------------------------------------------------------
@@ -1153,157 +1144,6 @@ class CbgLuckyWheel(_PluginBase):
                     {"component": "td", "text": format_signed(converted_magic)},
                     {"component": "td", "text": format_signed(-spent)},
                     {"component": "td", "text": format_signed(net)},
-                ],
-            })
-        return rows
-
-    @staticmethod
-    def __build_history_section(records: List[Dict[str, Any]]) -> Dict[str, Any]:
-        """构造可折叠的抽奖记录分节。
-
-        记录按「抽奖次数」聚合：同样的批次规模合并成一行，
-        展示批次数量、累计次数与奖品明细，避免逐批平铺。
-        """
-        groups = CbgLuckyWheel.__group_history(records)
-        rows = CbgLuckyWheel.__build_group_rows(groups)
-        table = {
-            "component": "VTable",
-            "props": {"density": "compact"},
-            "content": [
-                {
-                    "component": "thead",
-                    "content": [
-                        {
-                            "component": "tr",
-                            "content": [
-                                {"component": "th", "text": "时间"},
-                                {"component": "th", "text": "每批抽数"},
-                                {"component": "th", "text": "批数"},
-                                {"component": "th", "text": "累计抽数"},
-                                {"component": "th", "text": "奖品明细"},
-                            ],
-                        }
-                    ],
-                },
-                {"component": "tbody", "content": rows},
-            ],
-        }
-        total_batches = sum(group["batches"] for group in groups)
-        return {
-            "component": "VExpansionPanels",
-            "props": {"variant": "accordion", "multiple": True},
-            "content": [
-                {
-                    "component": "VExpansionPanel",
-                    "content": [
-                        {
-                            "component": "VExpansionPanelTitle",
-                            "content": [
-                                {
-                                    "component": "div",
-                                    "props": {"class": "d-flex align-center"},
-                                    "content": [
-                                        {"component": "span", "text": "🧾 抽奖记录"},
-                                        {"component": "VSpacer"},
-                                        {
-                                            "component": "VChip",
-                                            "props": {
-                                                "size": "x-small",
-                                                "variant": "tonal",
-                                                "color": "primary",
-                                            },
-                                            "text": f"{total_batches} 批 / {len(records)} 条",
-                                        },
-                                    ],
-                                }
-                            ],
-                        },
-                        {
-                            "component": "VExpansionPanelText",
-                            "content": [table] if groups else [
-                                {
-                                    "component": "div",
-                                    "props": {"class": "text-medium-emphasis"},
-                                    "text": "暂无记录",
-                                }
-                            ],
-                        },
-                    ],
-                }
-            ],
-        }
-
-    @staticmethod
-    def __group_history(records: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-        """把抽奖记录按相邻同规格批次合并。
-
-        只合并时间上连续、每批抽数相同的记录，不做跨小时归并——
-        跨小时的时间线已经由「按小时统计」承载，这里重复归并没有意义。
-        同时最多合并 MAX_HISTORY_GROUP 条，避免长期运行时一次渲染过多行。
-
-        :param records: 抽奖记录列表，按时间倒序
-        :return: 分组信息列表
-        """
-        groups: List[Dict[str, Any]] = []
-        for record in records[:MAX_HISTORY_GROUP * 20]:
-            prize_ids = record.get("prize_ids") or []
-            size = len(prize_ids)
-            stamp = str(record.get("time") or "")
-            last = groups[-1] if groups else None
-            if last is not None and last["size"] == size:
-                last["batches"] += 1
-                last["draws"] += size
-                last["end_time"] = stamp
-            else:
-                groups.append(
-                    {
-                        "size": size,
-                        "batches": 1,
-                        "draws": size,
-                        "start_time": stamp,
-                        "end_time": stamp,
-                        "wins": 0,
-                        "converted_count": 0,
-                        "prizes": {},
-                    }
-                )
-            group = groups[-1]
-            converted = is_vip_converted(record.get("extra_message"))
-            for prize_id in prize_ids:
-                prize = get_prize(prize_id)
-                if prize.win:
-                    group["wins"] += 1
-                if converted and prize.converted_magic:
-                    group["converted_count"] += 1
-                group["prizes"][prize.name] = group["prizes"].get(prize.name, 0) + 1
-            if len(groups) >= MAX_HISTORY_GROUP:
-                break
-        return groups
-
-    @staticmethod
-    def __build_group_rows(groups: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-        """构造分组后的抽奖记录表格行。"""
-        rows = []
-        for group in groups:
-            prizes = group["prizes"]
-            detail = "、".join(
-                f"{name} x {format_number(count)}"
-                for name, count in sorted(prizes.items(), key=lambda item: item[1], reverse=True)
-            )
-            converted = group["converted_count"]
-            if converted:
-                detail += f"（其中 {format_number(converted)} 个折算为魔力）"
-            start = group["start_time"]
-            end = group["end_time"]
-            span = start if start == end else f"{start} ~ {end}"
-            rows.append({
-                "component": "tr",
-                "content": [
-                    {"component": "td", "text": span or "-"},
-                    {"component": "td", "text": f"{group['size']} 抽"},
-                    {"component": "td", "text": format_number(group["batches"])},
-                    {"component": "td", "text": format_number(group["draws"])},
-                    {"component": "td", "text": detail or "无"},
                 ],
             })
         return rows

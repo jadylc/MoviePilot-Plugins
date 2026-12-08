@@ -32,9 +32,6 @@ REQUEST_TIMEOUT = 30
 # 详情页展示的历史条数
 PAGE_HISTORY_SIZE = 50
 
-# 「抽奖记录」分节最多展示的分组行数，避免长期运行后一次渲染过多行
-MAX_HISTORY_GROUP = 50
-
 # 账户信息缓存的过期时间（秒），过期后页面会重新采集
 USER_INFO_TTL = 300
 
